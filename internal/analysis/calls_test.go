@@ -130,7 +130,7 @@ class Q : P(1) {
 	// angle brackets at top level make the argument split uncertain
 	expectCalls(t, callDecls+`fun u(a: Int, b: Int) { two(a < b, c > (3)) }`)
 	// receiver lambdas of unknown type may provide the callee
-	expectCalls(t, callDecls+`fun u(x: Any) { x.run { two(1) } }`)
+	expectCalls(t, callDecls+`fun u(x: UnknownType) { x.run { two(1) } }`)
 	// annotations
 	expectCalls(t, callDecls+`@Suppress("a", "b") fun u() {}`)
 }
