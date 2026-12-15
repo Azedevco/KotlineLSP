@@ -59,14 +59,19 @@ type index struct {
 	memberExts map[string][]Target
 	// names: every declared (non-local) name, for "does this name exist at all" checks.
 	names map[string]bool
-	pkgs  map[string]bool // every package with declarations
+	// funcs: name -> every function declared with that name (top level, member, member extension);
+	// nonFunc: names that are also declared as something other than a function (property, class,
+	// parameter, enum entry, ...), which may be invoked with a trailing lambda too.
+	funcs   map[string][]Target
+	nonFunc map[string]bool
+	pkgs    map[string]bool // every package with declarations
 
 	lib *index // library declarations, consulted after the workspace's own
 }
 
 func newIndex(gen int) *index {
 	return &index{gen: gen, types: map[string][]Target{}, topLevel: map[string][]Target{},
-		byName: map[string][]Target{}, exts: map[string][]Target{}, memberExts: map[string][]Target{}, names: map[string]bool{},
+		byName: map[string][]Target{}, exts: map[string][]Target{}, memberExts: map[string][]Target{}, names: map[string]bool{}, funcs: map[string][]Target{}, nonFunc: map[string]bool{},
 		pkgs: map[string]bool{}}
 }
 
@@ -108,6 +113,17 @@ func (x *index) memberExtsOf(name string) []Target {
 		return x.memberExts[name]
 	}
 	return join(x.memberExts[name], x.lib.memberExts[name])
+}
+
+func (x *index) funcsOf(name string) []Target {
+	if x.lib == nil {
+		return x.funcs[name]
+	}
+	return join(x.funcs[name], x.lib.funcs[name])
+}
+
+func (x *index) nonFuncName(name string) bool {
+	return x.nonFunc[name] || x.lib != nil && x.lib.nonFunc[name]
 }
 
 func (x *index) hasName(name string) bool {
@@ -156,6 +172,11 @@ func (x *index) add(f *File, pkg string) {
 		for _, d := range ds {
 			if d.Name != "" {
 				x.names[d.Name] = true
+				if d.Kind == kotlin.KindFunction {
+					x.funcs[d.Name] = append(x.funcs[d.Name], Target{d, f})
+				} else {
+					x.nonFunc[d.Name] = true
+				}
 			}
 			if inClass && d.Receiver != "" && d.Name != "" {
 				x.memberExts[d.Name] = append(x.memberExts[d.Name], Target{d, f})
@@ -163,6 +184,7 @@ func (x *index) add(f *File, pkg string) {
 			for _, p := range d.Params {
 				if p.Name != "" {
 					x.names[p.Name] = true
+					x.nonFunc[p.Name] = true
 				}
 			}
 			if IsClassLike(d) || d.Name == "<script>" {

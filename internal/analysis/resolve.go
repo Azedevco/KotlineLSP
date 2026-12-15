@@ -432,6 +432,9 @@ type TypeRef struct {
 	Name   string  // simple type name
 	Static *Target // when the expression names a type itself (e.g. `Color` in `Color.RED`)
 	Full   Type    // full type (type arguments, nullability) when the certain-typing could determine it
+	// Scoped: the class declarations Name denotes as seen from the file that declared the
+	// expression's type (nil when not determined); simple names are ambiguous across libraries.
+	Scoped []Target
 }
 
 // ExprTypeEndingAt infers the type of the postfix expression ending at code token j.

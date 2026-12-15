@@ -55,6 +55,27 @@ func (r *Resolver) classCandidates(name string) ([]Target, bool) {
 		}
 		out = append(out, t)
 	}
+	// the bundled stub `class ArrayList<E>` stands for the platform class it is a typealias of
+	// on the JVM (java.util.ArrayList, ...), which has the full member list
+	if len(out) > 1 {
+		hasJava := false
+		for _, t := range out {
+			if t.File != r.W.builtins {
+				if pkg := r.W.PackageOf(t.File); pkg == "java.util" || pkg == "java.lang" {
+					hasJava = true
+				}
+			}
+		}
+		if hasJava {
+			var keep []Target
+			for _, t := range out {
+				if t.File != r.W.builtins {
+					keep = append(keep, t)
+				}
+			}
+			out = keep
+		}
+	}
 	// prefer the standard library's declarations over the bundled partial stubs
 	var real []Target
 	hasLib := false
@@ -141,8 +162,13 @@ func (r *Resolver) hasMember(t Target, static bool, name string) bool {
 	if t.Decl.HasModifier("data") && (name == "copy" || strings.HasPrefix(name, "component")) {
 		return true
 	}
+	getter, setter := "", ""
+	if name != "" && name[0] >= 'a' && name[0] <= 'z' {
+		cap := strings.ToUpper(name[:1]) + name[1:]
+		getter, setter = "get"+cap, "set"+cap // Java accessors are visible as synthetic properties
+	}
 	for _, m := range r.Members(t) {
-		if m.Decl.Name == name {
+		if m.Decl.Name == name || getter != "" && (m.Decl.Name == getter || m.Decl.Name == setter) {
 			return true
 		}
 	}
@@ -363,10 +389,14 @@ func (r *Resolver) certainNameSite(f *File, j int, depth int, call bool, site *c
 	if len(targets) == 0 {
 		return TypeRef{}, -1, false
 	}
+	if recv.Known() && IsQualified(code, j) {
+		targets = r.mostSpecificExts(targets, recv)
+	}
 	var out TypeRef
 	for i, tg := range targets {
 		d := tg.Decl
 		var tn string
+		var bodyRef *TypeRef
 		var static *Target
 		switch {
 		case d.Kind == kotlin.KindEnumEntry:
@@ -384,8 +414,12 @@ func (r *Resolver) certainNameSite(f *File, j int, depth int, call bool, site *c
 			return TypeRef{}, -1, false
 		case d.Kind == kotlin.KindFunction || d.Kind == kotlin.KindConstructor:
 			tn = r.TypeOf(tg)
-			if d.Type == "" && d.Kind == kotlin.KindFunction && d.Initializer != "" && !r.certainBody(tg, depth) {
-				return TypeRef{}, -1, false
+			if d.Type == "" && d.Kind == kotlin.KindFunction && d.Initializer != "" {
+				body, ok := r.certainBodyRef(tg, depth)
+				if !ok {
+					return TypeRef{}, -1, false
+				}
+				tn, bodyRef = body.Name, &body
 			}
 		default:
 			if call || d.Delegated || d.HasModifier("vararg") {
@@ -400,13 +434,29 @@ func (r *Resolver) certainNameSite(f *File, j int, depth int, call bool, site *c
 				break
 			}
 			tn = r.TypeOf(tg)
-			if d.Type == "" && !r.certainBody(tg, depth) {
-				return TypeRef{}, -1, false
+			if d.Type == "" {
+				body, ok := r.certainBodyRef(tg, depth)
+				if !ok {
+					return TypeRef{}, -1, false
+				}
+				tn, bodyRef = body.Name, &body
 			}
 		}
 		full := r.targetFull(f, tg, call, recv, site, depth)
+		var scoped []Target
+		switch {
+		case IsClassLike(d):
+			scoped = []Target{tg}
+		case d.Kind == kotlin.KindEnumEntry && d.Parent != nil:
+			scoped = []Target{{d.Parent, tg.File}}
+		case d.Type != "" && BaseType(d.Type) == tn:
+			scoped = r.scopedClasses(tg.File, tn)
+		case d.Type == "" && bodyRef != nil && bodyRef.Name == tn:
+			scoped = bodyRef.Scoped
+		}
 		if tn == "" && full.Known() {
 			tn = full.Name // generic return type bound from the receiver / arguments
+			scoped = nil
 		}
 		if tn == "" {
 			return TypeRef{}, -1, false
@@ -415,11 +465,16 @@ func (r *Resolver) certainNameSite(f *File, j int, depth int, call bool, site *c
 			full.Nullable = true // `a?.b` on a nullable `a`
 		}
 		if i == 0 {
-			out = TypeRef{Name: tn, Static: static, Full: full}
+			out = TypeRef{Name: tn, Static: static, Full: full, Scoped: scoped}
 		} else if tn != out.Name || (static == nil) != (out.Static == nil) {
 			return TypeRef{}, -1, false // overloads / several declarations disagree
-		} else if full.String() != out.Full.String() {
-			out.Full = Type{}
+		} else {
+			if full.String() != out.Full.String() {
+				out.Full = Type{}
+			}
+			if !sameTargets(scoped, out.Scoped) {
+				out.Scoped = nil
+			}
 		}
 	}
 	return out, start, true
@@ -436,6 +491,9 @@ func (r *Resolver) certainBody(t Target, depth int) bool {
 // certainBodyRef is certainBody that also returns the initializer's type.
 func (r *Resolver) certainBodyRef(t Target, depth int) (TypeRef, bool) {
 	d := t.Decl
+	if t.File != nil && strings.HasPrefix(d.Initializer, "for:") && d.Kind == kotlin.KindLocalVariable {
+		return r.certainForVar(t, depth)
+	}
 	if t.File == nil || d.BodyStart < 0 || d.BodyEnd <= d.BodyStart || strings.HasPrefix(d.Initializer, "for:") {
 		return TypeRef{}, false
 	}
@@ -446,6 +504,9 @@ func (r *Resolver) certainBodyRef(t Target, depth int) (TypeRef, bool) {
 	}
 	if k < 0 || code[k].End != d.BodyEnd {
 		return TypeRef{}, false
+	}
+	if ref, ok := r.certainBodyOp(t, code, k, depth); ok {
+		return ref, true
 	}
 	ref, start, ok := r.certainFrom(t.File, k, depth+1)
 	if !ok || start < 0 {
@@ -492,8 +553,9 @@ func (r *Resolver) UnresolvedMember(f *File, j int) bool {
 		return false
 	}
 	types, static := []string{ref.Name}, ref.Static != nil
-	// smart casts: a member of a type the value was checked against
-	if code[j-2].Kind == kotlin.Ident {
+	// smart casts: a member of a type the value was checked against (not for a qualified type
+	// name such as `x is Outer.Inner`, where the receiver is a type, not a value)
+	if code[j-2].Kind == kotlin.Ident && !inTypeChain(code, j-2) {
 		for _, st := range r.smartCastTypes(f, j-2) {
 			if len(r.MemberLookup(f, TypeRef{Name: st}, name)) > 0 {
 				return false
@@ -504,16 +566,21 @@ func (r *Resolver) UnresolvedMember(f *File, j int) bool {
 			types = append(types, st)
 		}
 	}
-	for _, tn := range types {
+	for ti, tn := range types {
 		if generatedName(tn) {
 			return false
 		}
 		cands, ok := r.classCandidates(tn)
+		scoped := ti == 0 && len(ref.Scoped) > 0 && ref.Name == tn
+		if scoped {
+			// the type as the declaring file sees it, rather than every class of that simple name
+			cands, ok = ref.Scoped, true
+		}
 		if !ok {
 			return false
 		}
 		for _, c := range cands {
-			if !r.complete(c, 0, map[*kotlin.Decl]bool{}) {
+			if scoped && !r.completeScoped(c, 0, map[*kotlin.Decl]bool{}) || !scoped && !r.complete(c, 0, map[*kotlin.Decl]bool{}) {
 				return false
 			}
 			if r.hasMember(c, static || c.Decl.Kind == kotlin.KindObject, name) {
@@ -571,8 +638,12 @@ func (r *Resolver) UnresolvedName(f *File, j int) bool {
 		if j > 0 && code[j-1].Kind == kotlin.Op && code[j-1].Text == "::" {
 			return false
 		}
-		if j+1 < len(code) && code[j+1].Kind == kotlin.Op && (code[j+1].Text == ":" || code[j+1].Text == "=") {
-			return false // function-type parameter names, named arguments
+		if j+1 < len(code) && code[j+1].Kind == kotlin.Op && code[j+1].Text == ":" {
+			return false // function-type parameter names
+		}
+		if j+1 < len(code) && code[j+1].Kind == kotlin.Op && code[j+1].Text == "=" &&
+			(j == 0 || code[j-1].Kind == kotlin.LParen || code[j-1].Kind == kotlin.Op && code[j-1].Text == ",") {
+			return false // named arguments (`name = value` elsewhere is an assignment)
 		}
 		if j+1 < len(code) && code[j+1].Kind == kotlin.Op && code[j+1].Text == "->" {
 			return false // lambda parameters the parser did not model
@@ -654,4 +725,254 @@ func (r *Resolver) importResolved(im kotlin.Import) bool {
 // ImportResolvedPublic reports whether a single import names something the index knows.
 func (r *Resolver) ImportResolvedPublic(im kotlin.Import) bool {
 	return im.Path == "" || r.importResolved(im)
+}
+
+// mostSpecificExts drops, among extensions applicable to recv, those another extension of the
+// same name overrides by having a more specific receiver (`String.trim` over `CharSequence.trim`,
+// any concrete receiver over a generic `T.foo`). Other targets are kept.
+func (r *Resolver) mostSpecificExts(targets []Target, recv Type) []Target {
+	type ext struct {
+		i       int
+		recv    string // "" for a type-parameter receiver
+		generic bool
+	}
+	var exts []ext
+	for i, tg := range targets {
+		d := tg.Decl
+		if d.Receiver == "" || d.Kind != kotlin.KindFunction && d.Kind != kotlin.KindProperty {
+			continue
+		}
+		pat := r.declReceiver(tg)
+		switch {
+		case pat.Param:
+			exts = append(exts, ext{i: i, generic: true})
+		case pat.Known() && r.recvCompatible(pat, recv) && pat.Name != "Any":
+			exts = append(exts, ext{i: i, recv: pat.Name})
+		default:
+			return targets // receiver not understood: keep everything
+		}
+	}
+	if len(exts) < 2 {
+		return targets
+	}
+	drop := map[int]bool{}
+	for _, a := range exts {
+		for _, b := range exts {
+			if a.i == b.i || b.generic {
+				continue
+			}
+			if a.generic || a.recv != b.recv && r.isStrictSub(b.recv, a.recv) {
+				drop[a.i] = true
+			}
+		}
+	}
+	var out []Target
+	for i, tg := range targets {
+		if !drop[i] {
+			out = append(out, tg)
+		}
+	}
+	return out
+}
+
+// isStrictSub reports whether class sub is a proper subtype of super (and not the other way round).
+func (r *Resolver) isStrictSub(sub, super string) bool {
+	if sub == super {
+		return false
+	}
+	if _, ok := r.AsSuper(Type{Name: sub}, super); !ok {
+		return false
+	}
+	_, back := r.AsSuper(Type{Name: super}, sub)
+	return !back
+}
+
+// certainBodyOp handles initializers whose outermost operator is a cast (`expr as T`, `as? T`)
+// or an elvis with a jump (`expr ?: continue`, `?: return`, `?: throw`, `?: break`): the type is
+// T, or the (non-null) type of expr. The operand must be a single postfix expression that
+// starts the body, so that no lower-precedence operator can change the result.
+func (r *Resolver) certainBodyOp(t Target, code []kotlin.Token, k int, depth int) (TypeRef, bool) {
+	d := t.Decl
+	b0 := t.File.CodeIndex(d.BodyStart)
+	for b0 >= 0 && b0 < len(code) && code[b0].Start < d.BodyStart {
+		b0++
+	}
+	if b0 < 0 || b0 >= len(code) {
+		return TypeRef{}, false
+	}
+	if code[b0].Kind == kotlin.Op && code[b0].Text == "=" {
+		b0++
+	}
+	nest := 0
+	for i := b0; i <= k; i++ {
+		switch code[i].Kind {
+		case kotlin.LParen, kotlin.LBracket, kotlin.LBrace, kotlin.TemplateStart:
+			nest++
+			continue
+		case kotlin.RParen, kotlin.RBracket, kotlin.RBrace, kotlin.TemplateEnd:
+			nest--
+			continue
+		}
+		if nest != 0 || i == b0 {
+			continue
+		}
+		tk := code[i]
+		switch {
+		case tk.Kind == kotlin.Keyword && (tk.Text == "as" || tk.Text == "as?"):
+			// `x as T` / `x as? T` with a simple (possibly nullable) T ending the body
+			j := i + 1
+			if j > k || code[j].Kind != kotlin.Ident {
+				return TypeRef{}, false
+			}
+			ty := Type{Name: strings.Trim(code[j].Text, "`"), Nullable: tk.Text == "as?"}
+			if j < k && code[j+1].Kind == kotlin.Op && code[j+1].Text == "?" {
+				ty.Nullable = true
+				j++
+			}
+			if j != k {
+				return TypeRef{}, false
+			}
+			if _, _, ok := r.certainFromStartingAt(t.File, i-1, b0, depth); !ok {
+				return TypeRef{}, false
+			}
+			return TypeRef{Name: ty.Name, Full: ty, Scoped: r.scopedClasses(t.File, ty.Name)}, true
+		case tk.Kind == kotlin.Op && tk.Text == "?:":
+			if i+1 > k {
+				return TypeRef{}, false
+			}
+			ref, _, ok := r.certainFromStartingAt(t.File, i-1, b0, depth)
+			if !ok || !ref.Full.Known() {
+				return TypeRef{}, false
+			}
+			ref.Full = ref.Full.NonNull()
+			ref.Static = nil
+			if code[i+1].Kind == kotlin.Keyword {
+				switch code[i+1].Text {
+				case "continue", "break", "return", "throw":
+					return ref, true
+				}
+			}
+			// `a ?: b` with both of the same certain type
+			rhs, _, ok := r.certainFromStartingAt(t.File, k, i+1, depth)
+			if !ok || rhs.Static != nil || !rhs.Full.Known() || rhs.Full.NonNull().String() != ref.Full.String() {
+				return TypeRef{}, false
+			}
+			return ref, true
+		}
+	}
+	return TypeRef{}, false
+}
+
+// certainFromStartingAt is certainFrom that also requires the expression to start at code index first.
+func (r *Resolver) certainFromStartingAt(f *File, j, first, depth int) (TypeRef, int, bool) {
+	ref, start, ok := r.certainFrom(f, j, depth+1)
+	if !ok || start != first {
+		return TypeRef{}, -1, false
+	}
+	return ref, start, true
+}
+
+// inTypeChain reports whether the dotted name ending at code token k is the type of an
+// `is` / `as` / `!is` check.
+func inTypeChain(code []kotlin.Token, k int) bool {
+	for k >= 2 && code[k-1].Kind == kotlin.Op && (code[k-1].Text == "." || code[k-1].Text == "?.") && code[k-2].Kind == kotlin.Ident {
+		k -= 2
+	}
+	if k == 0 {
+		return false
+	}
+	p := code[k-1]
+	return p.Kind == kotlin.Keyword && (p.Text == "is" || p.Text == "as" || p.Text == "as?" || p.Text == "!is") ||
+		p.Kind == kotlin.Op && p.Text == "!is"
+}
+
+// iterableElem maps iterable collection classes to their element type.
+func (r *Resolver) iterableElem(t Type) (Type, bool) {
+	if t.Nullable || !t.Known() {
+		return Type{}, false
+	}
+	switch t.Name {
+	case "IntRange", "IntProgression":
+		return Type{Name: "Int"}, true
+	case "LongRange", "LongProgression":
+		return Type{Name: "Long"}, true
+	case "CharRange", "CharProgression":
+		return Type{Name: "Char"}, true
+	case "Array":
+		if len(t.Args) == 1 && t.Args[0].Known() {
+			return t.Args[0], true
+		}
+		return Type{}, false
+	}
+	sup, ok := r.AsSuper(t, "Iterable")
+	if !ok || len(sup.Args) != 1 || !sup.Args[0].Known() {
+		return Type{}, false
+	}
+	return sup.Args[0], true
+}
+
+// certainForVar types the variable of `for (x in expr)` from the element type of expr.
+func (r *Resolver) certainForVar(t Target, depth int) (TypeRef, bool) {
+	f, d := t.File, t.Decl
+	code := f.Code()
+	idx := f.CodeIndex(d.NameStart)
+	if idx < 2 || idx+2 >= len(code) || code[idx-1].Kind != kotlin.LParen || code[idx-2].Kind != kotlin.Keyword ||
+		code[idx-2].Text != "for" || code[idx+1].Kind != kotlin.Keyword || code[idx+1].Text != "in" {
+		return TypeRef{}, false
+	}
+	close := matchFwd(code, idx-1)
+	if close < idx+3 {
+		return TypeRef{}, false
+	}
+	first, last := idx+2, close-1
+	// `a until b`, `a..b`, `a downTo b`: an Int range when both ends are certainly Int
+	for i := first + 1; i < last; i++ {
+		tk := code[i]
+		rng := tk.Kind == kotlin.Op && (tk.Text == ".." || tk.Text == "..<") ||
+			tk.Kind == kotlin.Ident && (tk.Text == "until" || tk.Text == "downTo")
+		if !rng || r.nestedAt(code, first, i) != 0 {
+			continue
+		}
+		lo, _, ok1 := r.certainFromStartingAt(f, i-1, first, depth)
+		hi, _, ok2 := r.certainFromStartingAt(f, last, i+1, depth)
+		if ok1 && ok2 && lo.Full.String() == "Int" && hi.Full.String() == "Int" {
+			return TypeRef{Name: "Int", Full: Type{Name: "Int"}}, true
+		}
+		return TypeRef{}, false
+	}
+	ref, _, ok := r.certainFromStartingAt(f, last, first, depth)
+	if !ok || ref.Static != nil {
+		return TypeRef{}, false
+	}
+	el, ok := r.iterableElem(ref.Full)
+	if !ok {
+		return TypeRef{}, false
+	}
+	return TypeRef{Name: el.Name, Full: el}, true
+}
+
+// nestedAt returns the bracket nesting depth of code token i relative to token from.
+func (r *Resolver) nestedAt(code []kotlin.Token, from, i int) int {
+	n := 0
+	for k := from; k < i; k++ {
+		switch code[k].Kind {
+		case kotlin.LParen, kotlin.LBracket, kotlin.LBrace, kotlin.TemplateStart:
+			n++
+		case kotlin.RParen, kotlin.RBracket, kotlin.RBrace, kotlin.TemplateEnd:
+			n--
+		}
+	}
+	return n
+}
+
+func sameTargets(a, b []Target) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Decl != b[i].Decl {
+			return false
+		}
+	}
+	return true
 }
