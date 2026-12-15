@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 
@@ -30,17 +31,50 @@ type Server struct {
 	snippets    bool
 	logger      *log.Logger
 	maxFiles    int
+
+	// libraries
+	tasks       chan func() // work posted back to the main loop by background jobs
+	depsEnabled bool        // initializationOptions.dependencies (default true)
+	offline     bool        // initializationOptions.offline
+	progress    bool        // client supports window/workDoneProgress
+	libRoot     string      // Gradle root whose libraries are loaded / loading
+	libsReady   bool        // library stubs are indexed
+	platform    bool        // a platform jar (android.jar) is on the classpath
+	reqID       int
 }
 
 // NewServer creates a server speaking over r/w.
 func NewServer(r io.Reader, w io.Writer, logger *log.Logger) *Server {
-	return &Server{conn: jsonrpc.NewConn(r, w), ws: analysis.New(), logger: logger, maxFiles: 20000}
+	return &Server{conn: jsonrpc.NewConn(r, w), ws: analysis.New(), logger: logger, maxFiles: 20000,
+		tasks: make(chan func(), 16), depsEnabled: true}
+}
+
+type readResult struct {
+	msg *jsonrpc.Message
+	err error
 }
 
 // Run serves until exit. It returns the process exit code.
 func (s *Server) Run() int {
+	msgs := make(chan readResult)
+	go func() {
+		for {
+			msg, err := s.conn.Read()
+			msgs <- readResult{msg, err}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	for {
-		msg, err := s.conn.Read()
+		var rr readResult
+		select {
+		case fn := <-s.tasks:
+			s.runTask(fn)
+			continue
+		case rr = <-msgs:
+		}
+		msg, err := rr.msg, rr.err
 		if err != nil {
 			if err == io.EOF || strings.Contains(err.Error(), "EOF") {
 				if s.shutdown {
@@ -63,6 +97,15 @@ func (s *Server) Run() int {
 		}
 		s.handle(msg)
 	}
+}
+
+func (s *Server) runTask(fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Printf("panic in background task: %v\n%s", r, debug.Stack())
+		}
+	}()
+	fn()
 }
 
 func (s *Server) handle(msg *jsonrpc.Message) {
@@ -128,6 +171,9 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (any, *jsonrpc.Err
 		if err == nil {
 			f := s.ws.Update(text.New(p.TextDocument.URI, p.TextDocument.Version, p.TextDocument.Text), true)
 			s.publishDiagnostics(f)
+			if s.libRoot == "" && strings.HasPrefix(f.URI, "file://") {
+				s.startLibraries(filepath.Dir(analysis.URIToPath(f.URI)))
+			}
 		}
 		return nil, nil
 	case "textDocument/didChange":
@@ -224,6 +270,13 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (any, *jsonrpc.Err
 func (s *Server) initialize(p InitializeParams) any {
 	s.initialized = true
 	s.snippets = p.Capabilities.TextDocument.Completion.CompletionItem.SnippetSupport
+	s.progress = p.Capabilities.Window.WorkDoneProgress
+	if v, ok := p.InitializationOptions["dependencies"].(bool); ok {
+		s.depsEnabled = v
+	}
+	if v, ok := p.InitializationOptions["offline"].(bool); ok {
+		s.offline = v
+	}
 	for _, wf := range p.WorkspaceFolders {
 		s.roots = append(s.roots, analysis.URIToPath(wf.URI))
 	}
@@ -283,6 +336,11 @@ func (s *Server) loadWorkspace() {
 	}
 	s.logger.Printf("indexed %d Kotlin files", total)
 	s.refreshOpenDiagnostics()
+	for _, root := range s.roots {
+		if s.libRoot == "" {
+			s.startLibraries(root)
+		}
+	}
 }
 
 func (s *Server) refreshOpenDiagnostics() {

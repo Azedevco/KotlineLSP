@@ -240,7 +240,7 @@ func modsFor(s *Server, t analysis.Target, decl bool) int {
 			m |= smDeprecated
 		}
 	}
-	if t.File != nil && s.ws.IsBuiltin(t.File) {
+	if t.File != nil && (s.ws.IsBuiltin(t.File) || s.ws.IsLibrary(t.File)) {
 		m |= smDefaultLibrary
 	}
 	return m

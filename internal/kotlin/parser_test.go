@@ -61,3 +61,33 @@ func TestParseErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestAnnotatedFunctionTypes(t *testing.T) {
+	src := `package x
+
+@Composable
+fun Theme(dark: Boolean = false, content: @Composable () -> Unit) {}
+fun Row(content: @Composable RowScope.() -> Unit, onClick: (@Composable () -> Unit)? = null) {}
+val f: @Composable (Int) -> Unit = {}
+fun g(a: @Suppress("x") String) {}
+`
+	f := Parse(src, false)
+	for _, e := range f.Errors {
+		t.Errorf("unexpected error %q at %q", e.Msg, src[e.Start:min(len(src), e.End+12)])
+	}
+	var types []string
+	f.Walk(func(d *Decl) bool {
+		if d.Kind == KindParameter {
+			types = append(types, d.Name+": "+d.Type)
+		}
+		return true
+	})
+	want := []string{"dark: Boolean", "content: @Composable () -> Unit", "content: @Composable RowScope.() -> Unit",
+		"onClick: (@Composable () -> Unit)?", "a: @Suppress(\"x\") String"}
+	for i, w := range want {
+		if i >= len(types) || types[i] != w {
+			t.Errorf("param types = %q, want %q", types, want)
+			break
+		}
+	}
+}

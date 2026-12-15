@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/Azedevco/KotlineLSP/internal/analysis"
+	"github.com/Azedevco/KotlineLSP/internal/deps"
 	"github.com/Azedevco/KotlineLSP/internal/text"
 )
 
@@ -39,6 +40,11 @@ func CheckFiles(paths []string, out io.Writer) int {
 	if len(files) == 0 {
 		files = s.ws.Files()
 	}
+	if len(paths) > 0 {
+		s.loadLibrariesSync(paths[0], func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "kotlin-lsp: "+format+"\n", args...)
+		})
+	}
 	code := 0
 	for _, f := range files {
 		path := analysis.URIToPath(f.URI)
@@ -55,6 +61,37 @@ func CheckFiles(paths []string, out io.Writer) int {
 		}
 	}
 	return code
+}
+
+// SyncDeps resolves and downloads the libraries of the Gradle project containing args[0]
+// (default: the current directory). Flags: --offline, --force.
+func SyncDeps(args []string, out io.Writer) int {
+	dir, opt := ".", deps.Options{}
+	for _, a := range args {
+		switch a {
+		case "--offline":
+			opt.Offline = true
+		case "--force", "-f":
+			opt.Force = true
+		default:
+			dir = a
+		}
+	}
+	root := deps.FindRoot(dir)
+	if root == "" {
+		fmt.Fprintf(out, "%s: not inside a Gradle project\n", dir)
+		return 2
+	}
+	opt.Log = func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }
+	cp, err := deps.Sync(root, opt)
+	if err != nil {
+		fmt.Fprintln(out, err)
+		return 1
+	}
+	for _, j := range cp.Jars {
+		fmt.Fprintln(out, j)
+	}
+	return 0
 }
 
 // FormatFiles formats files in place.

@@ -437,7 +437,11 @@ func (p *parser) parseContextParams() []*Decl {
 	return out
 }
 
-func (p *parser) parseAnnotation() string {
+func (p *parser) parseAnnotation() string { return p.parseAnnotationIn(false) }
+
+// parseAnnotationIn parses an annotation. In a type (`@Composable () -> Unit`), a `(` after
+// whitespace starts a function type rather than the annotation's arguments.
+func (p *parser) parseAnnotationIn(inType bool) string {
 	start := p.next().Start // @
 	if p.cur().Kind == Ident && p.peek(1).Is(":") && !p.peek(1).NL {
 		p.next() // use-site target
@@ -455,7 +459,7 @@ func (p *parser) parseAnnotation() string {
 	if p.at("<") {
 		p.parseTypeArgs()
 	}
-	if p.cur().Kind == LParen && !p.cur().NL {
+	if p.cur().Kind == LParen && !p.cur().NL && (!inType || p.cur().Start == p.prevEnd()) {
 		p.withCtx(p.ctxOrDummy(), func() { p.skipGroup() })
 	}
 	return p.src[start:p.prevEnd()]
@@ -604,7 +608,7 @@ func (p *parser) parseType() string {
 
 func (p *parser) parseTypeInner() bool {
 	for p.cur().Kind == At {
-		p.parseAnnotation()
+		p.parseAnnotationIn(true)
 	}
 	if p.at("suspend") && (p.peek(1).Kind == LParen || p.peek(1).Kind == Ident) {
 		p.next()

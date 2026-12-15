@@ -96,6 +96,8 @@ func (s *Server) describe(r *analysis.Resolver, t analysis.Target) string {
 	}
 	if s.ws.IsBuiltin(t.File) {
 		where += " · Kotlin standard library"
+	} else if s.ws.IsLibrary(t.File) {
+		where += " · library"
 	}
 	if where != "" {
 		b.WriteString("\n*" + strings.TrimPrefix(where, " · ") + "*\n")
@@ -400,7 +402,7 @@ func (s *Server) findReferencesIn(f *analysis.File, target analysis.Target) []ko
 
 func (s *Server) prepareRename(p TextDocumentPositionParams) any {
 	f, _, tok, ts := s.resolveAt(p)
-	if f == nil || len(ts) == 0 || s.ws.IsBuiltin(ts[0].File) || ts[0].Decl.Implicit {
+	if f == nil || len(ts) == 0 || s.ws.IsBuiltin(ts[0].File) || s.ws.IsLibrary(ts[0].File) || ts[0].Decl.Implicit {
 		return nil
 	}
 	if ts[0].Decl.Kind == kotlin.KindConstructor {
@@ -423,7 +425,7 @@ func validIdent(s string) bool {
 
 func (s *Server) rename(p RenameParams) (any, *jsonrpc.Error) {
 	_, _, _, ts := s.resolveAt(p.TextDocumentPositionParams)
-	if len(ts) == 0 || s.ws.IsBuiltin(ts[0].File) {
+	if len(ts) == 0 || s.ws.IsBuiltin(ts[0].File) || s.ws.IsLibrary(ts[0].File) {
 		return nil, &jsonrpc.Error{Code: jsonrpc.InvalidRequest, Message: "Cannot rename this symbol"}
 	}
 	name := strings.Trim(p.NewName, "`")

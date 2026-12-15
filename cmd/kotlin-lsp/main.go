@@ -6,6 +6,7 @@
 //	kotlin-lsp --version
 //	kotlin-lsp check FILE...   # print diagnostics (CI-friendly)
 //	kotlin-lsp fmt FILE...     # format files in place
+//	kotlin-lsp deps [DIR]      # download the Gradle project's libraries (and android.jar)
 package main
 
 import (
@@ -32,6 +33,8 @@ func main() {
 		os.Exit(lsp.CheckFiles(flag.Args()[1:], os.Stdout))
 	case "fmt":
 		os.Exit(lsp.FormatFiles(flag.Args()[1:], os.Stderr))
+	case "deps":
+		os.Exit(lsp.SyncDeps(flag.Args()[1:], os.Stdout))
 	}
 	var w io.Writer = os.Stderr
 	if *logFile != "" {

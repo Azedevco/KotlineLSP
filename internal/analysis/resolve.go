@@ -150,13 +150,13 @@ func (r *Resolver) LookupType(from *File, name string) []Target {
 	if name == "" {
 		return nil
 	}
-	ts := r.idx.types[name]
+	ts := r.idx.typesOf(name)
 	if len(ts) <= 1 || from == nil {
 		return r.followAliases(ts)
 	}
 	// rank: same file, same package, imported, builtins, others
 	pkg := r.W.PackageOf(from)
-	var same, pkgs, imported, builtin, other []Target
+	var same, pkgs, imported, builtin, defaults, other []Target
 	for _, t := range ts {
 		switch {
 		case t.File == from:
@@ -167,11 +167,14 @@ func (r *Resolver) LookupType(from *File, name string) []Target {
 			imported = append(imported, t)
 		case t.File == r.W.builtins:
 			builtin = append(builtin, t)
+		case isDefaultImport(r.W.PackageOf(t.File)):
+			defaults = append(defaults, t)
 		default:
 			other = append(other, t)
 		}
 	}
-	for _, group := range [][]Target{same, pkgs, imported, builtin, other} {
+	// the standard library's own declarations (when indexed) are complete; the bundled stubs are not
+	for _, group := range [][]Target{same, pkgs, imported, defaults, builtin, other} {
 		if len(group) > 0 {
 			return r.followAliases(group)
 		}
@@ -203,11 +206,24 @@ func (r *Resolver) isImported(from *File, t Target) bool {
 			return true
 		}
 		if !im.Star && strings.HasSuffix(im.Path, "."+t.Decl.Name) {
-			return true
+			// the import must name this declaration (pkg.Name or pkg.Outer.Name)
+			if pkg == "" || strings.HasPrefix(im.Path, pkg+".") {
+				return true
+			}
 		}
 	}
 	return false
 }
+
+var defaultImportSet = func() map[string]bool {
+	m := map[string]bool{}
+	for _, p := range DefaultImports {
+		m[p] = true
+	}
+	return m
+}()
+
+func isDefaultImport(pkg string) bool { return defaultImportSet[pkg] }
 
 // Members returns the members of a class-like declaration, including inherited ones.
 func (r *Resolver) Members(t Target) []Target {
@@ -236,7 +252,7 @@ func (r *Resolver) Members(t Target) []Target {
 	}
 	walk(t, 0)
 	if t.Decl.Name != "Any" {
-		for _, a := range r.idx.types["Any"] {
+		for _, a := range r.idx.typesOf("Any") {
 			if a.File == r.W.builtins {
 				for _, c := range a.Decl.Children {
 					out = append(out, Target{c, a.File})
@@ -315,14 +331,16 @@ func (r *Resolver) Extensions(from *File, typeName string, name string) []Target
 		}
 	}
 	if name != "" {
-		for _, t := range r.idx.exts[name] {
+		for _, t := range r.idx.extsOf(name) {
 			consider(t)
 		}
 		return out
 	}
-	for _, ts := range r.idx.exts {
-		for _, t := range ts {
-			consider(t)
+	for _, part := range r.idx.parts() {
+		for _, ts := range part.exts {
+			for _, t := range ts {
+				consider(t)
+			}
 		}
 	}
 	return out
@@ -362,7 +380,14 @@ func (r *Resolver) TypeOf(t Target) string {
 		return d.Name
 	}
 	if d.Type != "" {
-		return BaseType(d.Type)
+		bt := BaseType(d.Type)
+		// a type parameter of the declaration or of an enclosing class is not a class name
+		for p := d; p != nil; p = p.Parent {
+			if isTypeParam(p, bt) {
+				return ""
+			}
+		}
+		return bt
 	}
 	if d.Kind == kotlin.KindFunction && d.Initializer == "" {
 		if d.BodyStart >= 0 {
@@ -375,6 +400,9 @@ func (r *Resolver) TypeOf(t Target) string {
 	}
 	if r.depth > maxDepth || t.File == nil {
 		return ""
+	}
+	if d.Delegated {
+		return "" // `by` delegates: the type comes from getValue, which is not modelled
 	}
 	if d.Kind == kotlin.KindLocalVariable && strings.HasPrefix(d.Initializer, "for:") {
 		return ""
@@ -685,14 +713,14 @@ func (r *Resolver) MemberLookup(f *File, recv TypeRef, name string) []Target {
 		}
 	}
 	// unknown receiver: fall back to generic extensions (let/apply/...) only
-	for _, t := range r.idx.exts[name] {
+	for _, t := range r.idx.extsOf(name) {
 		if isTypeParam(t.Decl, BaseType(t.Decl.Receiver)) {
 			out = append(out, t)
 		}
 	}
 	if recv.Name == "" && recv.Static == nil && len(out) == 0 {
 		// last resort: extension with that name on anything
-		out = append(out, r.idx.exts[name]...)
+		out = append(out, r.idx.extsOf(name)...)
 	}
 	return out
 }
@@ -791,11 +819,13 @@ func (r *Resolver) lookupTopLevel(f *File, name string) []Target {
 		if i := strings.LastIndexByte(im.Path, '.'); i >= 0 {
 			pkg = im.Path[:i]
 		}
-		out = append(out, r.idx.topLevel[pkg+"\x00"+orig]...)
+		out = append(out, r.idx.topLevelOf(pkg, orig)...)
 		if len(out) == 0 {
 			// nested class import: a.b.Outer.Inner
-			for _, t := range r.idx.types[orig] {
-				out = append(out, t)
+			for _, t := range r.idx.typesOf(orig) {
+				if strings.HasSuffix(r.QualifiedName(t), "."+orig) && strings.HasPrefix(im.Path, r.W.PackageOf(t.File)) {
+					out = append(out, t)
+				}
 			}
 		}
 		if len(out) > 0 {
@@ -803,7 +833,7 @@ func (r *Resolver) lookupTopLevel(f *File, name string) []Target {
 		}
 	}
 	pkg := r.W.PackageOf(f)
-	for _, t := range r.idx.topLevel[pkg+"\x00"+name] {
+	for _, t := range r.idx.topLevelOf(pkg, name) {
 		if t.File != f {
 			out = append(out, t)
 		}
@@ -813,15 +843,20 @@ func (r *Resolver) lookupTopLevel(f *File, name string) []Target {
 	}
 	for _, im := range f.AST.Imports {
 		if im.Star {
-			out = append(out, r.idx.topLevel[im.Path+"\x00"+name]...)
+			out = append(out, r.idx.topLevelOf(im.Path, name)...)
 		}
 	}
 	if len(out) > 0 {
 		return out
 	}
-	for _, t := range r.idx.topLevel["kotlin\x00"+name] {
-		if t.Decl.Receiver == "" {
-			out = append(out, t)
+	for _, p := range DefaultImports {
+		for _, t := range r.idx.topLevelOf(p, name) {
+			if t.Decl.Receiver == "" {
+				out = append(out, t)
+			}
+		}
+		if len(out) > 0 {
+			return out
 		}
 	}
 	return out
@@ -878,22 +913,25 @@ func (r *Resolver) Visible(f *File, off int) []Target {
 		add(Target{d, f})
 	}
 	pkg := r.W.PackageOf(f)
-	for key, ts := range r.idx.topLevel {
-		p, _, _ := strings.Cut(key, "\x00")
-		imported := p == pkg || p == "kotlin"
-		if !imported {
-			for _, im := range f.AST.Imports {
-				if im.Star && im.Path == p {
-					imported = true
-				}
+	starred := map[string]bool{pkg: true}
+	for p := range defaultImportSet {
+		starred[p] = true
+	}
+	for _, im := range f.AST.Imports {
+		if im.Star {
+			starred[im.Path] = true
+		}
+	}
+	for _, part := range r.idx.parts() {
+		for key, ts := range part.topLevel {
+			p, _, _ := strings.Cut(key, "\x00")
+			if !starred[p] {
+				continue
 			}
-		}
-		if !imported {
-			continue
-		}
-		for _, t := range ts {
-			if t.Decl.Receiver == "" {
-				add(t)
+			for _, t := range ts {
+				if t.Decl.Receiver == "" {
+					add(t)
+				}
 			}
 		}
 	}
@@ -947,18 +985,29 @@ func (r *Resolver) resolveImportSegment(im kotlin.Import, t kotlin.Token) []Targ
 	if i := strings.LastIndexByte(im.Path, '.'); i >= 0 {
 		pkg = im.Path[:i]
 	}
-	if ts := r.idx.topLevel[pkg+"\x00"+name]; len(ts) > 0 {
+	if ts := r.idx.topLevelOf(pkg, name); len(ts) > 0 {
 		return ts
 	}
-	return r.idx.types[name]
+	var out []Target
+	for _, t := range r.idx.typesOf(name) {
+		if r.QualifiedName(t) == im.Path {
+			out = append(out, t)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	return r.idx.typesOf(name)
 }
 
 // TypesNamedPrefix returns all class-like declarations whose name starts with prefix.
 func (r *Resolver) TypesNamedPrefix(prefix string) []Target {
 	var out []Target
-	for n, ts := range r.idx.types {
-		if strings.HasPrefix(n, prefix) {
-			out = append(out, ts...)
+	for _, part := range r.idx.parts() {
+		for n, ts := range part.types {
+			if strings.HasPrefix(n, prefix) {
+				out = append(out, ts...)
+			}
 		}
 	}
 	return out
@@ -967,8 +1016,11 @@ func (r *Resolver) TypesNamedPrefix(prefix string) []Target {
 // TopLevelNamedPrefix returns top-level functions/properties (non-extension) whose name starts with prefix.
 func (r *Resolver) TopLevelNamedPrefix(prefix string) []Target {
 	var out []Target
-	for n, ts := range r.idx.byName {
-		if strings.HasPrefix(n, prefix) {
+	for _, part := range r.idx.parts() {
+		for n, ts := range part.byName {
+			if !strings.HasPrefix(n, prefix) {
+				continue
+			}
 			for _, t := range ts {
 				if t.Decl.Receiver == "" && !IsClassLike(t.Decl) && t.Decl.Kind != kotlin.KindTypeAlias {
 					out = append(out, t)

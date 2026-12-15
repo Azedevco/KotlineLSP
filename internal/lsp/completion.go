@@ -199,6 +199,8 @@ func (s *Server) completion(p CompletionParams) *CompletionList {
 		}
 		if s.ws.IsBuiltin(t.File) {
 			prio = 4
+		} else if s.ws.IsLibrary(t.File) {
+			prio = 3
 		}
 		add(s.itemFor(r, t, sortKey(prio, i), nil))
 	}

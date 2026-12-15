@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -36,11 +37,15 @@ type File struct {
 
 // Workspace holds all known files.
 type Workspace struct {
-	mu       sync.RWMutex
-	files    map[string]*File
-	builtins *File
-	gen      int
-	idx      *index
+	mu        sync.RWMutex
+	files     map[string]*File
+	builtins  *File
+	javaNames map[string]bool // class names of the project's .java sources (not parsed)
+	gen       int
+	idx       *index
+
+	lib      *index           // library stubs (immutable once built)
+	libFiles map[string]*File // uri -> library stub file
 }
 
 type index struct {
@@ -49,6 +54,129 @@ type index struct {
 	topLevel map[string][]Target // "pkg\x00name" -> top-level declarations
 	byName   map[string][]Target // simple name -> all top-level declarations
 	exts     map[string][]Target // name -> extension functions/properties
+	// memberExts: name -> extensions declared inside a class (`fun Modifier.weight()` in RowScope),
+	// usable only with that class as an implicit receiver.
+	memberExts map[string][]Target
+	// names: every declared (non-local) name, for "does this name exist at all" checks.
+	names map[string]bool
+	pkgs  map[string]bool // every package with declarations
+
+	lib *index // library declarations, consulted after the workspace's own
+}
+
+func newIndex(gen int) *index {
+	return &index{gen: gen, types: map[string][]Target{}, topLevel: map[string][]Target{},
+		byName: map[string][]Target{}, exts: map[string][]Target{}, memberExts: map[string][]Target{}, names: map[string]bool{},
+		pkgs: map[string]bool{}}
+}
+
+func join(a, b []Target) []Target {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	out := make([]Target, 0, len(a)+len(b))
+	return append(append(out, a...), b...)
+}
+
+func (x *index) typesOf(name string) []Target {
+	if x.lib == nil {
+		return x.types[name]
+	}
+	return join(x.types[name], x.lib.types[name])
+}
+
+func (x *index) topLevelOf(pkg, name string) []Target {
+	key := pkg + "\x00" + name
+	if x.lib == nil {
+		return x.topLevel[key]
+	}
+	return join(x.topLevel[key], x.lib.topLevel[key])
+}
+
+func (x *index) extsOf(name string) []Target {
+	if x.lib == nil {
+		return x.exts[name]
+	}
+	return join(x.exts[name], x.lib.exts[name])
+}
+
+func (x *index) memberExtsOf(name string) []Target {
+	if x.lib == nil {
+		return x.memberExts[name]
+	}
+	return join(x.memberExts[name], x.lib.memberExts[name])
+}
+
+func (x *index) hasName(name string) bool {
+	return x.names[name] || x.lib != nil && x.lib.names[name]
+}
+
+func (x *index) hasPackage(pkg string) bool {
+	return x.pkgs[pkg] || x.lib != nil && x.lib.pkgs[pkg]
+}
+
+// parts returns the workspace index followed by the library index.
+func (x *index) parts() []*index {
+	if x.lib == nil {
+		return []*index{x}
+	}
+	return []*index{x, x.lib}
+}
+
+// add indexes the declarations of f (package pkg).
+func (x *index) add(f *File, pkg string) {
+	var addTypes func(ds []*kotlin.Decl)
+	addTypes = func(ds []*kotlin.Decl) {
+		for _, d := range ds {
+			if d.Kind == kotlin.KindClass || d.Kind == kotlin.KindInterface || d.Kind == kotlin.KindObject || d.Kind == kotlin.KindTypeAlias {
+				if d.Name != "" {
+					x.types[d.Name] = append(x.types[d.Name], Target{d, f})
+				}
+				addTypes(d.Children)
+			}
+		}
+	}
+	addTypes(f.AST.Decls)
+	for _, d := range f.AST.Decls {
+		if d.Name == "" || d.Kind == kotlin.KindInit {
+			continue
+		}
+		t := Target{d, f}
+		x.topLevel[pkg+"\x00"+d.Name] = append(x.topLevel[pkg+"\x00"+d.Name], t)
+		x.byName[d.Name] = append(x.byName[d.Name], t)
+		if d.Receiver != "" {
+			x.exts[d.Name] = append(x.exts[d.Name], t)
+		}
+	}
+	var walk func(ds []*kotlin.Decl, inClass bool)
+	walk = func(ds []*kotlin.Decl, inClass bool) {
+		for _, d := range ds {
+			if d.Name != "" {
+				x.names[d.Name] = true
+			}
+			if inClass && d.Receiver != "" && d.Name != "" {
+				x.memberExts[d.Name] = append(x.memberExts[d.Name], Target{d, f})
+			}
+			for _, p := range d.Params {
+				if p.Name != "" {
+					x.names[p.Name] = true
+				}
+			}
+			if IsClassLike(d) || d.Name == "<script>" {
+				walk(d.Children, IsClassLike(d))
+			}
+		}
+	}
+	walk(f.AST.Decls, false)
+	x.pkgs[pkg] = true
+	for _, seg := range strings.Split(pkg, ".") {
+		if seg != "" {
+			x.names[seg] = true // fully qualified references start with a package name
+		}
+	}
 }
 
 // Target is a declaration in a file.
@@ -59,7 +187,7 @@ type Target struct {
 
 // New creates a workspace.
 func New() *Workspace {
-	w := &Workspace{files: map[string]*File{}}
+	w := &Workspace{files: map[string]*File{}, javaNames: map[string]bool{}}
 	doc := text.New(BuiltinsURI, 0, builtinsSrc)
 	w.builtins = &File{URI: BuiltinsURI, Doc: doc, AST: kotlin.Parse(builtinsSrc, false)}
 	return w
@@ -67,6 +195,61 @@ func New() *Workspace {
 
 // IsBuiltin reports whether f is the stdlib stub file.
 func (w *Workspace) IsBuiltin(f *File) bool { return f == w.builtins }
+
+// IsLibrary reports whether f is a generated library stub.
+func (w *Workspace) IsLibrary(f *File) bool {
+	if f == nil {
+		return false
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	_, ok := w.libFiles[f.URI]
+	return ok
+}
+
+// HasLibraries reports whether library stubs are loaded.
+func (w *Workspace) HasLibraries() bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.lib != nil
+}
+
+// LibSource is a library stub to index.
+type LibSource struct {
+	Path   string
+	Source string
+}
+
+// SetLibraries parses and indexes library stubs, replacing any previous ones.
+func (w *Workspace) SetLibraries(srcs []LibSource) {
+	files := make([]*File, len(srcs))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, runtime.NumCPU())
+	for i, s := range srcs {
+		wg.Add(1)
+		go func(i int, s LibSource) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			uri := PathToURI(s.Path)
+			ast := kotlin.Parse(s.Source, false)
+			ast.Tokens = nil // declarations only: keep memory low
+			files[i] = &File{URI: uri, Doc: text.New(uri, 0, s.Source), AST: ast}
+		}(i, s)
+	}
+	wg.Wait()
+	lib := newIndex(0)
+	byURI := make(map[string]*File, len(files))
+	for _, f := range files {
+		lib.add(f, f.AST.Package)
+		byURI[f.URI] = f
+	}
+	w.mu.Lock()
+	w.lib = lib
+	w.libFiles = byURI
+	w.gen++
+	w.mu.Unlock()
+}
 
 // Update sets file contents and reparses.
 func (w *Workspace) Update(doc *text.Document, open bool) *File {
@@ -104,7 +287,10 @@ func (w *Workspace) Get(uri string) *File {
 	if uri == BuiltinsURI {
 		return w.builtins
 	}
-	return w.files[uri]
+	if f, ok := w.files[uri]; ok {
+		return f
+	}
+	return w.libFiles[uri]
 }
 
 // Files returns all workspace files sorted by URI.
@@ -131,9 +317,25 @@ func (w *Workspace) LoadDir(root string, limit int) int {
 			return nil
 		}
 		if d.IsDir() {
+			if path != root && d.Name() == "build" {
+				// sources generated by KSP/kapt/etc. are referenced like normal code
+				if gen := filepath.Join(path, "generated"); gen != path {
+					if st, err := os.Stat(gen); err == nil && st.IsDir() {
+						n += w.LoadDir(gen, limit-n)
+					}
+				}
+				return filepath.SkipDir
+			}
 			if path != root && (skipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".")) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if strings.HasSuffix(path, ".java") {
+			w.mu.Lock()
+			w.javaNames[strings.TrimSuffix(d.Name(), ".java")] = true
+			w.gen++
+			w.mu.Unlock()
 			return nil
 		}
 		if !strings.HasSuffix(path, ".kt") && !strings.HasSuffix(path, ".kts") {
@@ -233,44 +435,31 @@ func (w *Workspace) index() *index {
 		return idx
 	}
 	gen := w.gen
+	lib := w.lib
 	files := make([]*File, 0, len(w.files)+1)
 	files = append(files, w.builtins)
-	for _, f := range w.files {
+	for uri, f := range w.files {
+		if _, isLib := w.libFiles[uri]; isLib {
+			continue // a library stub opened in the editor is already indexed
+		}
 		files = append(files, f)
 	}
 	w.mu.RUnlock()
 	sort.Slice(files[1:], func(i, j int) bool { return files[1+i].URI < files[1+j].URI })
 
-	idx := &index{gen: gen, types: map[string][]Target{}, topLevel: map[string][]Target{},
-		byName: map[string][]Target{}, exts: map[string][]Target{}}
+	idx := newIndex(gen)
+	idx.lib = lib
+	w.mu.RLock()
+	for n := range w.javaNames {
+		idx.names[n] = true
+	}
+	w.mu.RUnlock()
 	for _, f := range files {
 		pkg := f.AST.Package
 		if f == w.builtins {
 			pkg = "kotlin"
 		}
-		var addTypes func(ds []*kotlin.Decl)
-		addTypes = func(ds []*kotlin.Decl) {
-			for _, d := range ds {
-				if d.Kind == kotlin.KindClass || d.Kind == kotlin.KindInterface || d.Kind == kotlin.KindObject || d.Kind == kotlin.KindTypeAlias {
-					if d.Name != "" {
-						idx.types[d.Name] = append(idx.types[d.Name], Target{d, f})
-					}
-					addTypes(d.Children)
-				}
-			}
-		}
-		addTypes(f.AST.Decls)
-		for _, d := range f.AST.Decls {
-			if d.Name == "" || d.Kind == kotlin.KindInit {
-				continue
-			}
-			t := Target{d, f}
-			idx.topLevel[pkg+"\x00"+d.Name] = append(idx.topLevel[pkg+"\x00"+d.Name], t)
-			idx.byName[d.Name] = append(idx.byName[d.Name], t)
-			if d.Receiver != "" {
-				idx.exts[d.Name] = append(idx.exts[d.Name], t)
-			}
-		}
+		idx.add(f, pkg)
 	}
 	w.mu.Lock()
 	if w.gen == gen {
@@ -280,7 +469,7 @@ func (w *Workspace) index() *index {
 	return idx
 }
 
-// AllTopLevel returns all top-level declarations of the workspace (excluding builtins).
+// AllTopLevel returns all top-level declarations of the workspace (excluding builtins and libraries).
 func (w *Workspace) AllTopLevel() []Target {
 	idx := w.index()
 	var out []Target
@@ -298,6 +487,9 @@ func (w *Workspace) AllTopLevel() []Target {
 func (w *Workspace) PackageOf(f *File) string {
 	if f == w.builtins {
 		return "kotlin"
+	}
+	if f == nil {
+		return ""
 	}
 	return f.AST.Package
 }
