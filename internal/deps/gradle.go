@@ -471,11 +471,8 @@ func loadCatalog(path string) *catalog {
 	section := ""
 	lines := strings.Split(string(data), "\n")
 	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSpace(lines[i])
-		if j := strings.Index(line, " #"); j >= 0 && !strings.Contains(line[:j], "\"#") {
-			line = strings.TrimSpace(line[:j])
-		}
-		if line == "" || line[0] == '#' {
+		line := stripTomlComment(lines[i])
+		if line == "" {
 			continue
 		}
 		if line[0] == '[' {
@@ -489,9 +486,9 @@ func loadCatalog(path string) *catalog {
 		key := strings.Trim(strings.TrimSpace(line[:eq]), `"`)
 		val := strings.TrimSpace(line[eq+1:])
 		// multi-line arrays / inline tables
-		for (strings.Count(val, "[") > strings.Count(val, "]") || strings.Count(val, "{") > strings.Count(val, "}")) && i+1 < len(lines) {
+		for tomlDepth(val) > 0 && i+1 < len(lines) {
 			i++
-			val += " " + strings.TrimSpace(lines[i])
+			val += " " + stripTomlComment(lines[i])
 		}
 		if section == "versions" {
 			if strings.HasPrefix(val, "{") {
@@ -546,6 +543,47 @@ func loadCatalog(path string) *catalog {
 		}
 	}
 	return c
+}
+
+// stripTomlComment trims a line and removes a trailing `# comment` that is outside quotes.
+func stripTomlComment(line string) string {
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '#':
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+// tomlDepth is the number of unclosed '[' and '{' in s, ignoring those inside quotes.
+func tomlDepth(s string) int {
+	var quote byte
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '[' || c == '{':
+			depth++
+		case c == ']' || c == '}':
+			depth--
+		}
+	}
+	return depth
 }
 
 // tomlField extracts `key = "value"` (or a nested inline table) from an inline table.

@@ -4,8 +4,11 @@ import (
 	"archive/zip"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/Azedevco/KotlineLSP/internal/deps"
 	"testing"
 )
 
@@ -63,10 +66,37 @@ func ts(t *Type) string {
 	}
 	return s
 }
+
+// cachedJar returns the newest jar in the kotlin-lsp cache matching the glob (relative to the
+// cache dir), or skips the test when it is not cached.
+func cachedJar(t *testing.T, pattern string) string {
+	t.Helper()
+	m, _ := filepath.Glob(filepath.Join(deps.CacheDir(), filepath.FromSlash(pattern)))
+	sort.Strings(m)
+	if len(m) == 0 {
+		t.Skipf("jar %s not in cache %s", pattern, deps.CacheDir())
+	}
+	// prefer release versions over pre-releases
+	for i := len(m) - 1; i >= 0; i-- {
+		l := strings.ToLower(m[i])
+		if !strings.Contains(l, "alpha") && !strings.Contains(l, "beta") && !strings.Contains(l, "-rc") {
+			return m[i]
+		}
+	}
+	return m[len(m)-1]
+}
+
+const (
+	m3Glob     = "maven/androidx/compose/material3/material3-android/*/*.classes.jar"
+	layoutGlob = "maven/androidx/compose/foundation/foundation-layout-android/*/*.classes.jar"
+	stdlibGlob = "maven/org/jetbrains/kotlin/kotlin-stdlib/2.*/kotlin-stdlib-*[0-9].jar"
+	androidJar = "android/android-*.jar"
+)
+
 func TestReal(t *testing.T) {
-	m3, _ := filepath.Glob(os.Getenv("HOME") + "/.cache/kotlin-lsp/maven/androidx/compose/material3/material3-android/*/*.classes.jar")
+	m3 := cachedJar(t, m3Glob)
 	for _, e := range []string{"androidx/compose/material3/MaterialTheme.class", "androidx/compose/material3/Shapes.class"} {
-		c := load(t, m3[0], e)
+		c := load(t, m3, e)
 		k, err := DecodeClass(c.Kotlin)
 		if err != nil {
 			t.Fatal(err)
@@ -78,42 +108,26 @@ func TestReal(t *testing.T) {
 		for _, f := range k.Functions {
 			t.Logf("  fun %s(%d) : %s", f.Name, len(f.Params), ts(f.Return))
 		}
-		for _, f := range k.Constructors {
-			s := ""
-			for _, p := range f.Params {
-				s += p.Name + ":" + ts(p.Type) + fmt.Sprint(p.HasDefault) + ", "
-			}
-			t.Logf("  init(%s)", s)
-		}
 	}
-	c := load(t, m3[0], "androidx/compose/material3/ButtonKt.class")
+	c := load(t, m3, "androidx/compose/material3/ButtonKt.class")
 	p, err := DecodePackage(c.Kotlin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range p.Functions[:3] {
-		s := ""
-		for _, x := range f.Params {
-			s += x.Name + ":" + ts(x.Type) + ", "
-		}
-		t.Logf("fun %s(%s): %s recv=%s", f.Name, s, ts(f.Return), ts(f.Receiver))
+	if len(p.Functions) == 0 {
+		t.Fatal("ButtonKt has no functions")
 	}
-	ui, _ := filepath.Glob(os.Getenv("HOME") + "/.cache/kotlin-lsp/maven/androidx/compose/foundation/foundation-layout-android/*/*.classes.jar")
-	c = load(t, ui[0], "androidx/compose/foundation/layout/RowScope.class")
-	k, _ := DecodeClass(c.Kotlin)
-	for _, f := range k.Functions {
-		t.Logf("RowScope fun %s recv=%s ret=%s", f.Name, ts(f.Receiver), ts(f.Return))
-	}
-	a := load(t, os.Getenv("HOME")+"/.cache/kotlin-lsp/android/android-37.jar", "android/os/Bundle.class")
-	t.Logf("Bundle super=%s ifaces=%v methods=%d kotlin=%v", a.Super, a.Interfaces, len(a.Methods), a.Kotlin != nil)
+	a := cachedJar(t, androidJar)
+	b := load(t, a, "android/os/Bundle.class")
+	t.Logf("Bundle super=%s ifaces=%v methods=%d", b.Super, b.Interfaces, len(b.Methods))
 }
 
 func TestBuiltins(t *testing.T) {
-	js, _ := filepath.Glob(os.Getenv("HOME") + "/.cache/kotlin-lsp/maven/org/jetbrains/kotlin/kotlin-stdlib/2.*/kotlin-stdlib-*.jar")
-	if len(js) == 0 {
-		t.Skip()
+	js := cachedJar(t, stdlibGlob)
+	zr, err := zip.OpenReader(js)
+	if err != nil {
+		t.Skip(err)
 	}
-	zr, _ := zip.OpenReader(js[0])
 	defer zr.Close()
 	for _, f := range zr.File {
 		if f.Name != "kotlin/kotlin.kotlin_builtins" && f.Name != "kotlin/collections/collections.kotlin_builtins" {
@@ -127,17 +141,5 @@ func TestBuiltins(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Logf("%s: %d classes, pkg funcs %d", f.Name, len(cs), len(p.Functions))
-		for _, c := range cs {
-			if c.Name == "kotlin/String" || c.Name == "kotlin/collections/List" {
-				var ns []string
-				for _, fn := range c.Functions {
-					ns = append(ns, fn.Name)
-				}
-				for _, pr := range c.Properties {
-					ns = append(ns, "val "+pr.Name+":"+ts(pr.Return))
-				}
-				t.Logf("%s supers=%v: %v", c.Name, ts(c.Supertypes[0]), ns)
-			}
-		}
 	}
 }
