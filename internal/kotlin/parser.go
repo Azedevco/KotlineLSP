@@ -610,8 +610,11 @@ func (p *parser) parseTypeInner() bool {
 	for p.cur().Kind == At {
 		p.parseAnnotationIn(true)
 	}
-	if p.at("suspend") && (p.peek(1).Kind == LParen || p.peek(1).Kind == Ident) {
+	if p.at("suspend") && (p.peek(1).Kind == LParen || p.peek(1).Kind == Ident || p.peek(1).Kind == At) {
 		p.next()
+		for p.cur().Kind == At {
+			p.parseAnnotationIn(true)
+		}
 	}
 	ok := false
 	if p.cur().Kind == LParen {

@@ -310,6 +310,7 @@ func (r *Resolver) readPOM(c Coord, depth int) (*pom, error) {
 			for k, v := range parent.managed {
 				p.managed[k] = v
 			}
+			p.deps = append(p.deps, parent.deps...) // <dependencies> are inherited
 		}
 		p.props["project.parent.version"] = x.Parent.Version
 		p.props["parent.version"] = x.Parent.Version
@@ -560,25 +561,27 @@ func CompareVersions(a, b string) int {
 	pa, pb := versionParts(a), versionParts(b)
 	for i := 0; i < len(pa) || i < len(pb); i++ {
 		if i >= len(pa) {
-			return -extraSign(pb[i])
+			if s := extraSign(pb[i]); s != 0 {
+				return -s
+			}
+			continue
 		}
 		if i >= len(pb) {
-			return extraSign(pa[i])
+			if s := extraSign(pa[i]); s != 0 {
+				return s
+			}
+			continue
 		}
 		x, y := pa[i], pb[i]
-		xn, xe := strconv.Atoi(x)
-		yn, ye := strconv.Atoi(y)
+		xn, yn := isNumeric(x), isNumeric(y)
 		switch {
-		case xe == nil && ye == nil:
-			if xn != yn {
-				if xn < yn {
-					return -1
-				}
-				return 1
+		case xn && yn:
+			if c := compareNumeric(x, y); c != 0 {
+				return c
 			}
-		case xe == nil:
+		case xn:
 			return 1 // numeric > qualifier
-		case ye == nil:
+		case yn:
 			return -1
 		default:
 			if c := qualifierRank(x) - qualifierRank(y); c != 0 {
@@ -595,9 +598,37 @@ func CompareVersions(a, b string) int {
 	return 0
 }
 
-// extraSign: the effect of an extra trailing part on the longer version.
+func isNumeric(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// compareNumeric compares digit strings of any length.
+func compareNumeric(x, y string) int {
+	x, y = strings.TrimLeft(x, "0"), strings.TrimLeft(y, "0")
+	if len(x) != len(y) {
+		if len(x) < len(y) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(x, y)
+}
+
+// extraSign is the effect of an extra trailing part on the longer version: 0 for a zero
+// (1.0 == 1.0.0), 1 if the longer version is newer, -1 for pre-release qualifiers (1.0-rc1 < 1.0).
 func extraSign(p string) int {
-	if _, err := strconv.Atoi(p); err == nil {
+	if isNumeric(p) {
+		if strings.TrimLeft(p, "0") == "" {
+			return 0
+		}
 		return 1
 	}
 	if qualifierRank(p) >= qualifierRank("release") {
