@@ -372,7 +372,7 @@ type arg struct {
 	tokens             []kotlin.Token // value tokens (without `name =`)
 }
 
-func matchFwd(code []kotlin.Token, open int) int {
+func matchParenFwd(code []kotlin.Token, open int) int {
 	depth := 0
 	for k := open; k < len(code); k++ {
 		switch code[k].Kind {
@@ -671,7 +671,7 @@ func (r *Resolver) checkCall(f *File, code []kotlin.Token, j int, name string, w
 		}
 	}
 	open := j + 1
-	closeIdx := matchFwd(code, open)
+	closeIdx := matchParenFwd(code, open)
 	if closeIdx < 0 {
 		return nil
 	}

@@ -35,7 +35,10 @@ func (r *Resolver) classCandidates(name string) ([]Target, bool) {
 	for _, t := range r.idx.typesOf(name) {
 		if t.Decl.Kind == kotlin.KindTypeAlias {
 			alias := BaseType(t.Decl.Type)
-			if alias == "" || alias == name {
+			if alias == name {
+				continue // `typealias StringBuilder = StringBuilder`: stands for the same-named platform class
+			}
+			if alias == "" {
 				return nil, false
 			}
 			r.depth++
@@ -74,6 +77,21 @@ func (r *Resolver) classCandidates(name string) ([]Target, bool) {
 // complete reports whether the whole supertype hierarchy of t is known (no builtin stubs,
 // which are partial, except Any).
 func (r *Resolver) complete(t Target, depth int, seen map[*kotlin.Decl]bool) bool {
+	if depth == 0 {
+		if v, ok := r.compl[t.Decl]; ok {
+			return v
+		}
+		v := r.completeWalk(t, depth, seen)
+		if r.compl == nil {
+			r.compl = map[*kotlin.Decl]bool{}
+		}
+		r.compl[t.Decl] = v
+		return v
+	}
+	return r.completeWalk(t, depth, seen)
+}
+
+func (r *Resolver) completeWalk(t Target, depth int, seen map[*kotlin.Decl]bool) bool {
 	if depth > maxDepth {
 		return false
 	}
@@ -98,8 +116,10 @@ func (r *Resolver) complete(t Target, depth int, seen map[*kotlin.Decl]bool) boo
 		if name == "Any" {
 			continue
 		}
-		cands, ok := r.classCandidates(name)
-		if !ok {
+		// resolve the supertype the way Members does (by scope), so that an unrelated
+		// `kotlinx.serialization.Serializable` does not hide `java.io.Serializable`
+		cands := r.scopedClasses(t.File, name)
+		if len(cands) == 0 {
 			return false
 		}
 		for _, c := range cands {
@@ -169,16 +189,21 @@ func (r *Resolver) extensionMayApply(f *File, typeName string, static bool, name
 }
 
 func (r *Resolver) isSubtype(t Target, super string, depth int) bool {
-	if depth > maxDepth {
+	return r.isSubtypeSeen(t, super, depth, map[*kotlin.Decl]bool{})
+}
+
+func (r *Resolver) isSubtypeSeen(t Target, super string, depth int, seen map[*kotlin.Decl]bool) bool {
+	if depth > maxDepth || seen[t.Decl] {
 		return false
 	}
+	seen[t.Decl] = true
 	if t.Decl.Name == super {
 		return true
 	}
 	for _, s := range t.Decl.Supertypes {
 		cands, _ := r.classCandidates(BaseType(s))
 		for _, c := range cands {
-			if r.isSubtype(c, super, depth+1) {
+			if r.isSubtypeSeen(c, super, depth+1, seen) {
 				return true
 			}
 		}
@@ -208,6 +233,7 @@ func (r *Resolver) certainFrom(f *File, j int, depth int) (TypeRef, int, bool) {
 		if j > 0 && code[j-1].Kind == kotlin.Op && code[j-1].Text == "-" && (j == 1 || !endsOperand(code[j-2])) {
 			start = j - 1
 		}
+		ref.Full = Type{Name: ref.Name}
 		return ref, start, ref.Name != ""
 	case kotlin.StringEnd:
 		for k := j - 1; k >= 0; k-- {
@@ -218,20 +244,38 @@ func (r *Resolver) certainFrom(f *File, j int, depth int) (TypeRef, int, bool) {
 						return TypeRef{}, -1, false
 					}
 				}
-				return TypeRef{Name: "String"}, k, true
+				return TypeRef{Name: "String", Full: Type{Name: "String"}}, k, true
 			}
 		}
 		return TypeRef{}, -1, false
 	case kotlin.Keyword:
 		if t.Text == "true" || t.Text == "false" {
-			return TypeRef{Name: "Boolean"}, j, true
+			return TypeRef{Name: "Boolean", Full: Type{Name: "Boolean"}}, j, true
 		}
-		return TypeRef{}, -1, false // this/super (implicit receivers are not modelled), null, ...
+		if t.Text == "this" && !(j+1 < len(code) && code[j+1].Kind == kotlin.At) {
+			if ts, _, lead := r.implicitThisesLead(f, t.Start); lead && ts[0].Known() {
+				return TypeRef{Name: ts[0].Name, Full: ts[0]}, j, true
+			}
+		}
+		return TypeRef{}, -1, false // super, this@label, null, ...
 	case kotlin.Op:
 		if t.Text == "!!" {
-			return r.certainFrom(f, j-1, depth+1)
+			ref, st, ok := r.certainFrom(f, j-1, depth+1)
+			ref.Full = ref.Full.NonNull()
+			return ref, st, ok
 		}
 		return TypeRef{}, -1, false
+	case kotlin.RBrace:
+		// call with a trailing lambda: `foo { }` / `a.foo(x) { }`
+		open := matchBack(code, j)
+		if open <= 0 || code[open].Kind != kotlin.LBrace {
+			return TypeRef{}, -1, false
+		}
+		cs := r.callSiteOf(f, open)
+		if cs.kind != siteCall || !cs.trailing {
+			return TypeRef{}, -1, false
+		}
+		return r.certainNameSite(f, cs.callee, depth, true, &cs)
 	case kotlin.RParen:
 		open := matchBack(code, j)
 		if open <= 0 {
@@ -240,16 +284,18 @@ func (r *Resolver) certainFrom(f *File, j int, depth int) (TypeRef, int, bool) {
 		prev := code[open-1]
 		switch {
 		case prev.Kind == kotlin.Ident:
-			return r.certainName(f, open-1, depth, true)
+			return r.certainNameSite(f, open-1, depth, true, &callSite{open: open, close: j, callee: open - 1})
 		case prev.Kind == kotlin.Op && prev.Text == ">":
 			if lt := matchAngleBack(code, open-1); lt > 0 && code[lt-1].Kind == kotlin.Ident {
-				return r.certainName(f, lt-1, depth, true)
+				cs := &callSite{open: open, close: j, callee: lt - 1, hasTyArgs: true, typeArgs: r.parseTypeArgs(f, lt, open-1)}
+				return r.certainNameSite(f, lt-1, depth, true, cs)
 			}
 		default:
 			// parenthesized expression: only `(x as T)` / `(x as? T)` with a simple T
 			if j-2 > open && code[j-2].Kind == kotlin.Keyword && (code[j-2].Text == "as" || code[j-2].Text == "as?") &&
 				code[j-1].Kind == kotlin.Ident {
-				return TypeRef{Name: strings.Trim(code[j-1].Text, "`")}, open, true
+				ty := Type{Name: strings.Trim(code[j-1].Text, "`"), Nullable: code[j-2].Text == "as?"}
+				return TypeRef{Name: ty.Name, Full: ty}, open, true
 			}
 		}
 		return TypeRef{}, -1, false
@@ -274,17 +320,33 @@ func endsOperand(t kotlin.Token) bool {
 
 // certainName: the type of the name at j, used as a value (call=false) or called (call=true).
 func (r *Resolver) certainName(f *File, j int, depth int, call bool) (TypeRef, int, bool) {
+	return r.certainNameSite(f, j, depth, call, nil)
+}
+
+// certainNameSite is certainName for a call whose argument list is described by site.
+func (r *Resolver) certainNameSite(f *File, j int, depth int, call bool, site *callSite) (TypeRef, int, bool) {
 	code := f.Code()
 	start := j
+	var recv Type
+	var recvStatic *Target
+	recvNullable := false
 	if IsQualified(code, j) {
 		if code[j-1].Text == "::" {
 			return TypeRef{}, -1, false
 		}
-		_, s, ok := r.certainFrom(f, j-2, depth+1)
+		rr, s, ok := r.certainFrom(f, j-2, depth+1)
 		if !ok {
 			return TypeRef{}, -1, false
 		}
 		start = s
+		recv, recvStatic = rr.Full, rr.Static
+		if recvStatic != nil {
+			recv = Type{Name: recvStatic.Decl.Name}
+		}
+		if code[j-1].Text == "?." {
+			recvNullable = recv.Nullable
+			recv = recv.NonNull()
+		}
 	}
 	var targets []Target
 	for _, tg := range r.resolveIdentAt(f, j) {
@@ -292,6 +354,9 @@ func (r *Resolver) certainName(f *File, j int, depth int, call bool) (TypeRef, i
 		// `MaterialTheme.x` is the object, `MaterialTheme()` the function of the same name
 		if !call && isFun || call && tg.Decl.Kind == kotlin.KindObject {
 			continue
+		}
+		if call && site != nil && tg.Decl.Kind == kotlin.KindFunction && !arityOK(code, *site, tg.Decl) {
+			continue // another overload fits the argument count
 		}
 		targets = append(targets, tg)
 	}
@@ -323,21 +388,38 @@ func (r *Resolver) certainName(f *File, j int, depth int, call bool) (TypeRef, i
 				return TypeRef{}, -1, false
 			}
 		default:
-			if call || d.Kind == kotlin.KindLambdaParam || d.Delegated || d.HasModifier("vararg") {
+			if call || d.Delegated || d.HasModifier("vararg") {
 				return TypeRef{}, -1, false
+			}
+			if d.Kind == kotlin.KindLambdaParam {
+				lt := r.lambdaParamType(tg.File, d)
+				if !lt.Known() {
+					return TypeRef{}, -1, false
+				}
+				tn = lt.Name
+				break
 			}
 			tn = r.TypeOf(tg)
 			if d.Type == "" && !r.certainBody(tg, depth) {
 				return TypeRef{}, -1, false
 			}
 		}
+		full := r.targetFull(f, tg, call, recv, site, depth)
+		if tn == "" && full.Known() {
+			tn = full.Name // generic return type bound from the receiver / arguments
+		}
 		if tn == "" {
 			return TypeRef{}, -1, false
 		}
+		if recvNullable && full.Name != "" {
+			full.Nullable = true // `a?.b` on a nullable `a`
+		}
 		if i == 0 {
-			out = TypeRef{Name: tn, Static: static}
+			out = TypeRef{Name: tn, Static: static, Full: full}
 		} else if tn != out.Name || (static == nil) != (out.Static == nil) {
 			return TypeRef{}, -1, false // overloads / several declarations disagree
+		} else if full.String() != out.Full.String() {
+			out.Full = Type{}
 		}
 	}
 	return out, start, true
@@ -347,18 +429,27 @@ func (r *Resolver) certainName(f *File, j int, depth int, call bool) (TypeRef, i
 // the initializer must be a single postfix expression (no top-level binary operator such as
 // `?:`) whose type is certain.
 func (r *Resolver) certainBody(t Target, depth int) bool {
+	_, ok := r.certainBodyRef(t, depth)
+	return ok
+}
+
+// certainBodyRef is certainBody that also returns the initializer's type.
+func (r *Resolver) certainBodyRef(t Target, depth int) (TypeRef, bool) {
 	d := t.Decl
 	if t.File == nil || d.BodyStart < 0 || d.BodyEnd <= d.BodyStart || strings.HasPrefix(d.Initializer, "for:") {
-		return false
+		return TypeRef{}, false
 	}
 	code := t.File.Code()
 	k := t.File.CodeIndex(d.BodyEnd)
-	if k < 0 || code[k].End != d.BodyEnd {
-		return false
+	if k > 0 && code[k].Start == d.BodyEnd && code[k-1].End == d.BodyEnd {
+		k-- // a token (`;`, `)`) directly follows the body
 	}
-	_, start, ok := r.certainFrom(t.File, k, depth+1)
+	if k < 0 || code[k].End != d.BodyEnd {
+		return TypeRef{}, false
+	}
+	ref, start, ok := r.certainFrom(t.File, k, depth+1)
 	if !ok || start < 0 {
-		return false
+		return TypeRef{}, false
 	}
 	// the expression must start the body (after `=` when the span includes it)
 	first := start
@@ -366,9 +457,9 @@ func (r *Resolver) certainBody(t Target, depth int) bool {
 		first--
 	}
 	if first < start && !(first == start-1 && code[first].Kind == kotlin.Op && code[first].Text == "=") {
-		return false
+		return TypeRef{}, false
 	}
-	return true
+	return ref, true
 }
 
 // UnresolvedMember reports whether the identifier at code index j (preceded by `.` or `?.`)
@@ -501,95 +592,12 @@ func (r *Resolver) UnresolvedName(f *File, j int) bool {
 	return true
 }
 
-// inReceiverLambda reports whether code token j sits inside a lambda passed to a call whose
-// parameter may be a function with receiver (`apply {}`, `copy {}`, generated builders) or
-// to a callee we cannot resolve: unqualified names there can be members of that receiver.
+// inReceiverLambda reports whether code token j sits inside a lambda whose implicit receiver
+// is not fully known (see lambdaReceivers): unqualified names there can be members of that
+// receiver. Lambdas whose function type is known are modelled by Lookup instead.
 func (r *Resolver) inReceiverLambda(f *File, j int) bool {
-	code := f.Code()
-	bodies := map[int]bool{}
-	f.AST.Walk(func(d *kotlin.Decl) bool {
-		if d.BodyStart >= 0 && d.Kind != kotlin.KindLocalVariable && d.Kind != kotlin.KindProperty && !d.Implicit {
-			bodies[d.BodyStart] = true
-		}
-		return true
-	})
-	depth := 0
-	for k := j - 1; k >= 0; k-- {
-		switch code[k].Kind {
-		case kotlin.RBrace, kotlin.TemplateEnd:
-			depth++
-		case kotlin.LBrace, kotlin.TemplateStart:
-			if depth > 0 {
-				depth--
-				continue
-			}
-			if code[k].Kind == kotlin.LBrace && r.lambdaMayHaveReceiver(f, k, bodies) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (r *Resolver) lambdaMayHaveReceiver(f *File, k int, bodies map[int]bool) bool {
-	code := f.Code()
-	if k == 0 || bodies[code[k].Start] {
-		return false
-	}
-	prev := code[k-1]
-	callee := -1
-	switch {
-	case prev.Kind == kotlin.Ident:
-		callee = k - 1
-	case prev.Kind == kotlin.RParen:
-		open := matchBack(code, k-1)
-		if open <= 0 {
-			return true
-		}
-		b := code[open-1]
-		if b.Kind == kotlin.Keyword || b.Kind == kotlin.Ident && b.Text == "when" {
-			return false // if/while/for/when/catch header
-		}
-		if b.Kind == kotlin.Ident {
-			callee = open - 1
-		} else if b.Kind == kotlin.Op && b.Text == ">" {
-			if lt := matchAngleBack(code, open-1); lt > 0 && code[lt-1].Kind == kotlin.Ident {
-				callee = lt - 1
-			}
-		} else {
-			return true
-		}
-	case prev.Kind == kotlin.Op && prev.Text == ">":
-		if lt := matchAngleBack(code, k-1); lt > 0 && code[lt-1].Kind == kotlin.Ident {
-			callee = lt - 1
-		}
-	default:
-		return false // `= {`, `-> {`, `else {`, ...: a plain block or lambda value
-	}
-	if callee < 0 {
-		return true
-	}
-	targets := r.resolveIdentAt(f, callee)
-	if len(targets) == 0 {
-		return true
-	}
-	for _, tg := range targets {
-		d := tg.Decl
-		if d.Kind == kotlin.KindClass || d.Kind == kotlin.KindObject {
-			return true // constructor / unknown invoke
-		}
-		if d.Kind != kotlin.KindFunction && d.Kind != kotlin.KindConstructor {
-			return true
-		}
-		if len(d.Params) == 0 {
-			return true
-		}
-		last := d.Params[len(d.Params)-1].Type
-		if !strings.Contains(last, "->") || strings.Contains(last, ".(") || isTypeParam(d, BaseType(last)) {
-			return true
-		}
-	}
-	return false
+	_, unknown := r.lambdaReceivers(f, f.Code()[j].Start)
+	return unknown
 }
 
 // ImportsResolved reports whether every import of f names something the index knows.
@@ -641,4 +649,9 @@ func (r *Resolver) importResolved(im kotlin.Import) bool {
 		}
 	}
 	return false
+}
+
+// ImportResolvedPublic reports whether a single import names something the index knows.
+func (r *Resolver) ImportResolvedPublic(im kotlin.Import) bool {
+	return im.Path == "" || r.importResolved(im)
 }

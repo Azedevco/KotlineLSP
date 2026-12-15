@@ -37,6 +37,7 @@ func (s *Server) diagnostics(f *analysis.File) []Diagnostic {
 	out = append(out, s.localDiagnostics(f)...)
 	out = append(out, s.unresolvedDiagnostics(f)...)
 	out = append(out, s.callDiagnostics(f)...)
+	out = append(out, s.unsafeCallDiagnostics(f)...)
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i].Range.Start, out[j].Range.Start
 		if a.Line != b.Line {
