@@ -336,6 +336,9 @@ func (r *Resolver) lambdaSigAt(f *File, k int) lambdaSig {
 type callCand struct {
 	T    Target
 	Recv Type // actual receiver (zero if none / unknown)
+	// Implicit: Recv is an implicit receiver in scope (`runCatching { }` inside a class), not
+	// an explicit `x.` receiver
+	Implicit bool
 }
 
 func (r *Resolver) calleeCandidates(f *File, cs callSite) ([]callCand, bool) {
@@ -367,8 +370,16 @@ func (r *Resolver) calleeCandidates(f *File, cs callSite) ([]callCand, bool) {
 			r.hasNullEvidence(f, c-2, strings.Trim(code[c-2].Text, "`"), c) {
 			recv = recv.NonNull() // smart-cast by a null check: `if (x != null) x.let { ... }`
 		}
+		seen := map[*kotlin.Decl]bool{}
 		for _, tg := range r.resolveIdentAt(f, c) {
-			out = append(out, callCand{tg, recv})
+			out = append(out, callCand{T: tg, Recv: recv})
+			seen[tg.Decl] = true
+		}
+		// extensions overloading a member of the same name (`Grid.items(count)` / `Grid.items(list)`)
+		for _, tg := range r.Extensions(f, recv.Name, strings.Trim(code[c].Text, "`")) {
+			if !seen[tg.Decl] {
+				out = append(out, callCand{T: tg, Recv: recv})
+			}
 		}
 		return out, len(out) > 0
 	}
@@ -381,12 +392,12 @@ func (r *Resolver) calleeCandidates(f *File, cs callSite) ([]callCand, bool) {
 		}
 	}
 	for _, tg := range r.resolveIdentAt(f, c) {
-		out = append(out, callCand{tg, Type{}})
+		out = append(out, callCand{T: tg})
 	}
 	for _, th := range thises {
 		if th.Known() {
 			for _, tg := range r.Extensions(f, th.Name, name) {
-				out = append(out, callCand{tg, th})
+				out = append(out, callCand{tg, th, true})
 			}
 		}
 	}
@@ -412,6 +423,7 @@ func (r *Resolver) calleeCandidates(f *File, cs callSite) ([]callCand, bool) {
 		for _, th := range thises {
 			if th.Known() && r.recvCompatible(pat, th) {
 				out[i].Recv = th
+				out[i].Implicit = true
 				break
 			}
 		}
@@ -470,6 +482,9 @@ func (r *Resolver) computeSig(f *File, k int) lambdaSig {
 	arity := len(entries)
 	cands, ok := r.calleeCandidates(f, cs)
 	if !ok {
+		if r.noReceiverLambda(f, cs) {
+			return lambdaSig{Known: true}
+		}
 		return lambdaSig{}
 	}
 	var sigs []lambdaSig
@@ -494,6 +509,9 @@ func (r *Resolver) computeSig(f *File, k int) lambdaSig {
 		if p == nil || p.HasModifier("vararg") {
 			continue
 		}
+		if !r.argsCompatible(f, cs, d, p) {
+			continue // another overload takes these arguments
+		}
 		pt := ParseType(p.Type).MarkParams(r.paramNamer(d))
 		if pt.Func == nil {
 			continue // SAM interface or generic parameter: ignored when a function-typed overload fits
@@ -507,7 +525,9 @@ func (r *Resolver) computeSig(f *File, k int) lambdaSig {
 		}
 		ft := pt.Subst(bind)
 		s := lambdaSig{Known: true, Params: ft.Func.Params, Ret: ft.Func.Ret}
-		if ft.Func.Recv != nil {
+		if ft.Func.Recv != nil && !(cd.Implicit && d.Receiver != "" && ft.Func.Recv.String() == cd.Recv.String()) {
+			// (a lambda receiver that is the implicit receiver of the call itself, as in
+			// `runCatching { }` inside a class, adds nothing to the scope)
 			s.HasRecv, s.Recv = true, *ft.Func.Recv
 		}
 		sigs = append(sigs, s)
@@ -526,6 +546,82 @@ func (r *Resolver) computeSig(f *File, k int) lambdaSig {
 		}
 	}
 	return sigs[0]
+}
+
+// noReceiverLambda reports whether a lambda passed to the qualified call cs, whose receiver is
+// not known, certainly has no implicit receiver: every function of that name that could take
+// the lambda declares a plain (receiver-less) function type, SAM interface or generic type for
+// the parameter, and the name is not also declared as a property, class, ...
+func (r *Resolver) noReceiverLambda(f *File, cs callSite) bool {
+	code := f.Code()
+	c := cs.callee
+	if c < 2 || !IsQualified(code, c) || code[c-1].Text == "::" {
+		return false
+	}
+	name := strings.Trim(code[c].Text, "`")
+	if r.idx.nonFuncName(name) {
+		return false
+	}
+	for _, im := range f.AST.Imports {
+		if im.Alias == name {
+			return false
+		}
+	}
+	local := false
+	f.AST.Walk(func(d *kotlin.Decl) bool {
+		if d.Name == name && d.Parent != nil && !IsClassLike(d.Parent) {
+			local = true // local declarations are not indexed
+		}
+		return true
+	})
+	if local {
+		return false
+	}
+	fits := 0
+	for _, tg := range r.idx.funcsOf(name) {
+		d := tg.Decl
+		if !arityOK(code, cs, d) {
+			continue
+		}
+		var p *kotlin.Decl
+		switch {
+		case cs.argName != "":
+			for _, q := range d.Params {
+				if q.Name == cs.argName {
+					p = q
+				}
+			}
+		case cs.trailing:
+			if len(d.Params) > 0 {
+				p = d.Params[len(d.Params)-1]
+			}
+		case cs.argIdx < len(d.Params):
+			p = d.Params[cs.argIdx]
+		}
+		if p == nil {
+			continue
+		}
+		if p.HasModifier("vararg") {
+			return false
+		}
+		pt := ParseType(p.Type).MarkParams(r.paramNamer(d))
+		switch {
+		case pt.Func != nil:
+			if pt.Func.Recv != nil {
+				return false
+			}
+		case pt.Name == "":
+			return false
+		case !pt.Param:
+			for _, t := range r.idx.typesOf(pt.Name) {
+				if t.Decl.Kind == kotlin.KindTypeAlias {
+					return false // may stand for a function type with receiver
+				}
+			}
+		}
+		fits++
+	}
+	return fits > 0
 }
 
 type argSeg struct{ s, e int }
@@ -572,16 +668,17 @@ func arityOK(code []kotlin.Token, cs callSite, d *kotlin.Decl) bool {
 	return n >= required && n <= len(d.Params)
 }
 
-// bindArgs binds type parameters from the non-lambda arguments of the call.
-func (r *Resolver) bindArgs(f *File, cs callSite, fn Target, lamParam *kotlin.Decl, tps map[string]bool, bind map[string]Type) {
+// argsCompatible reports false when some argument of known type certainly cannot be passed to
+// the parameter of fn it lines up with (a `List` where `Int` or `Array<T>` is declared), which
+// rules fn out as the callee. It errs on the side of true: numeric literals, nullable
+// mismatches, generic, function-typed and unknown parameter types are never rejected.
+func (r *Resolver) argsCompatible(f *File, cs callSite, d *kotlin.Decl, lamParam *kotlin.Decl) bool {
 	if cs.open < 0 || cs.close < 0 {
-		return
+		return true
 	}
 	code := f.Code()
-	d := fn.Decl
 	isP := r.paramNamer(d)
-	segs := argSegments(code, cs.open, cs.close)
-	for idx, sg := range segs {
+	for idx, sg := range argSegments(code, cs.open, cs.close) {
 		var p *kotlin.Decl
 		start := sg.s
 		if sg.e-sg.s >= 2 && code[sg.s].Kind == kotlin.Ident && code[sg.s+1].Kind == kotlin.Op && code[sg.s+1].Text == "=" {
@@ -594,6 +691,70 @@ func (r *Resolver) bindArgs(f *File, cs callSite, fn Target, lamParam *kotlin.De
 		} else if idx < len(d.Params) {
 			p = d.Params[idx]
 		}
+		if p == nil || p == lamParam || p.Type == "" || p.HasModifier("vararg") {
+			continue
+		}
+		pt := ParseType(p.Type).MarkParams(isP)
+		if pt.Param || pt.Func != nil || pt.Name == "" || pt.Name == "Any" {
+			continue
+		}
+		ref, st, ok := r.certainFrom(f, sg.e, 1)
+		if !ok || st != start || ref.Static != nil || !ref.Full.Known() || numericType[ref.Full.Name] {
+			continue
+		}
+		if ref.Full.Name == pt.Name {
+			continue
+		}
+		pc, ok1 := r.classCandidates(pt.Name)
+		ac, ok2 := r.classCandidates(ref.Full.Name)
+		if !ok1 || !ok2 || len(pc) == 0 {
+			continue
+		}
+		complete := true
+		for _, c := range ac {
+			if !r.complete(c, 0, map[*kotlin.Decl]bool{}) {
+				complete = false
+			}
+		}
+		if !complete {
+			continue
+		}
+		if _, sub := r.AsSuper(ref.Full, pt.Name); !sub {
+			return false
+		}
+	}
+	return true
+}
+
+var numericType = map[string]bool{"Int": true, "Long": true, "Short": true, "Byte": true, "Double": true, "Float": true,
+	"UInt": true, "ULong": true, "UShort": true, "UByte": true}
+
+// bindArgs binds type parameters from the non-lambda arguments of the call.
+func (r *Resolver) bindArgs(f *File, cs callSite, fn Target, lamParam *kotlin.Decl, tps map[string]bool, bind map[string]Type) {
+	if cs.open < 0 || cs.close < 0 {
+		return
+	}
+	code := f.Code()
+	d := fn.Decl
+	isP := r.paramNamer(d)
+	segs := argSegments(code, cs.open, cs.close)
+	varargSeen, varargBad := map[*kotlin.Decl]string{}, map[*kotlin.Decl]bool{}
+	varargArg := map[*kotlin.Decl][2]any{}
+	for idx, sg := range segs {
+		var p *kotlin.Decl
+		start := sg.s
+		if sg.e-sg.s >= 2 && code[sg.s].Kind == kotlin.Ident && code[sg.s+1].Kind == kotlin.Op && code[sg.s+1].Text == "=" {
+			for _, q := range d.Params {
+				if q.Name == strings.Trim(code[sg.s].Text, "`") {
+					p = q
+				}
+			}
+			start = sg.s + 2
+		} else if idx < len(d.Params) {
+			p = d.Params[idx]
+		} else if n := len(d.Params); n > 0 && d.Params[n-1].HasModifier("vararg") {
+			p = d.Params[n-1] // further positional arguments feed the vararg
+		}
 		if p == nil || p == lamParam || p.Type == "" {
 			continue
 		}
@@ -603,9 +764,28 @@ func (r *Resolver) bindArgs(f *File, cs callSite, fn Target, lamParam *kotlin.De
 		}
 		ref, st, ok := r.certainFrom(f, sg.e, 1)
 		if !ok || st != start || ref.Static != nil || !ref.Full.Known() {
+			if p.HasModifier("vararg") {
+				varargBad[p] = true // an argument of unknown type: the element type is unknown
+			}
+			continue
+		}
+		if p.HasModifier("vararg") {
+			// all vararg elements must agree, otherwise the element type is their (unknown) supertype
+			key := ref.Full.NonNull().String()
+			if prev, seen := varargSeen[p]; seen && prev != key {
+				varargBad[p] = true
+				continue
+			}
+			varargSeen[p] = key
+			varargArg[p] = [2]any{pt, ref.Full}
 			continue
 		}
 		r.unify(pt, ref.Full, tps, bind)
+	}
+	for p, a := range varargArg {
+		if !varargBad[p] {
+			r.unify(a[0].(Type), a[1].(Type), tps, bind)
+		}
 	}
 }
 

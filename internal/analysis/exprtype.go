@@ -100,7 +100,7 @@ func (r *Resolver) targetFull(f *File, tg Target, call bool, recv Type, cs *call
 	if d.Kind != kotlin.KindFunction && d.Kind != kotlin.KindProperty {
 		return base
 	}
-	bind, _, ok := r.bindCallee(f, callCand{tg, recv}, cs, nil)
+	bind, _, ok := r.bindCallee(f, callCand{T: tg, Recv: recv}, cs, nil)
 	if !ok {
 		return Type{}
 	}
