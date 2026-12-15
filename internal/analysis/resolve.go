@@ -137,9 +137,13 @@ const maxDepth = 12
 
 // Resolver resolves names within a workspace.
 type Resolver struct {
-	W     *Workspace
-	idx   *index
-	depth int
+	W       *Workspace
+	idx     *index
+	depth   int
+	lam     map[*File]*fileLam     // per-file lambda model (see lambda.go)
+	noSuper map[string]bool        // memo of failed supertype views (see types.go)
+	scoped  map[scopedKey][]Target // memo of scopedClasses
+	compl   map[*kotlin.Decl]bool  // memo of complete
 }
 
 // NewResolver creates a resolver bound to the current index.
@@ -205,7 +209,7 @@ func (r *Resolver) isImported(from *File, t Target) bool {
 		if im.Star && im.Path == pkg {
 			return true
 		}
-		if !im.Star && strings.HasSuffix(im.Path, "."+t.Decl.Name) {
+		if n := t.Decl.Name; !im.Star && len(im.Path) > len(n) && im.Path[len(im.Path)-len(n)-1] == '.' && strings.HasSuffix(im.Path, n) {
 			// the import must name this declaration (pkg.Name or pkg.Outer.Name)
 			if pkg == "" || strings.HasPrefix(im.Path, pkg+".") {
 				return true
@@ -427,6 +431,7 @@ func (r *Resolver) TypeOf(t Target) string {
 type TypeRef struct {
 	Name   string  // simple type name
 	Static *Target // when the expression names a type itself (e.g. `Color` in `Color.RED`)
+	Full   Type    // full type (type arguments, nullability) when the certain-typing could determine it
 }
 
 // ExprTypeEndingAt infers the type of the postfix expression ending at code token j.
@@ -522,7 +527,11 @@ func (r *Resolver) ExprTypeEndingAt(f *File, j int) TypeRef {
 				tt := tg
 				return TypeRef{Name: tg.Decl.Name, Static: &tt}
 			}
-			if tg.Decl.Kind == kotlin.KindLambdaParam && tg.Decl.Implicit {
+			if tg.Decl.Kind == kotlin.KindLambdaParam && tg.Decl.Type == "" {
+				// `it` and untyped lambda parameters: from the lambda's function type
+				if lt := r.lambdaParamType(tg.File, tg.Decl); lt.Known() {
+					return TypeRef{Name: lt.Name, Full: lt}
+				}
 				return TypeRef{}
 			}
 			return TypeRef{Name: r.TypeOf(tg)}
@@ -579,20 +588,11 @@ func matchAngleBack(code []kotlin.Token, j int) int {
 	return -1
 }
 
-// thisType returns the type `this` refers to at off.
+// thisType returns the type `this` refers to at off ("" if unknown): the innermost implicit
+// receiver among receiver lambdas, extension functions and classes.
 func (r *Resolver) thisType(f *File, off int) string {
-	chain := Enclosing(f, off)
-	for k := len(chain) - 1; k >= 0; k-- {
-		d := chain[k]
-		if d.Receiver != "" && d.BodyStart >= 0 && off >= d.BodyStart {
-			return BaseType(d.Receiver)
-		}
-		if IsClassLike(d) {
-			if d.Kind == kotlin.KindEnumEntry && d.Parent != nil {
-				return d.Parent.Name
-			}
-			return d.Name
-		}
+	if ts, _, lead := r.implicitThisesLead(f, off); lead {
+		return ts[0].Name
 	}
 	return ""
 }
@@ -728,6 +728,7 @@ func (r *Resolver) MemberLookup(f *File, recv TypeRef, name string) []Target {
 // Lookup resolves an unqualified name visible at off.
 func (r *Resolver) Lookup(f *File, off int, name string) []Target {
 	chain := Enclosing(f, off)
+	lrs, _ := r.lambdaReceivers(f, off)
 	for k := len(chain) - 1; k >= 0; k-- {
 		d := chain[k]
 		var best *kotlin.Decl
@@ -740,6 +741,13 @@ func (r *Resolver) Lookup(f *File, off int, name string) []Target {
 		}
 		if best != nil {
 			return []Target{{best, f}}
+		}
+		// implicit receivers of lambdas inside this declaration (`Row { weight }`)
+		for len(lrs) > 0 && lrs[0].pos >= declBodyPos(d) {
+			if m := r.receiverMembers(f, lrs[0].T, name); len(m) > 0 {
+				return dedup(m)
+			}
+			lrs = lrs[1:]
 		}
 		var out []Target
 		for _, group := range [][]*kotlin.Decl{d.Params, d.ContextParams, d.TypeParams} {
@@ -775,7 +783,20 @@ func (r *Resolver) Lookup(f *File, off int, name string) []Target {
 			out = nil
 		}
 	}
+	for _, lr := range lrs {
+		if m := r.receiverMembers(f, lr.T, name); len(m) > 0 {
+			return dedup(m)
+		}
+	}
 	return r.lookupTopLevel(f, name)
+}
+
+// declBodyPos is the offset from which d's body (and its lambdas) starts.
+func declBodyPos(d *kotlin.Decl) int {
+	if d.BodyStart >= 0 {
+		return d.BodyStart
+	}
+	return d.Start
 }
 
 func onlyGeneric(ts []Target) bool {
@@ -878,6 +899,7 @@ func (r *Resolver) Visible(f *File, off int) []Target {
 		out = append(out, t)
 	}
 	chain := Enclosing(f, off)
+	lrs, _ := r.lambdaReceivers(f, off)
 	for k := len(chain) - 1; k >= 0; k-- {
 		d := chain[k]
 		for i := len(d.Locals) - 1; i >= 0; i-- {
@@ -885,6 +907,12 @@ func (r *Resolver) Visible(f *File, off int) []Target {
 			if l.ScopeStart <= off && off <= l.ScopeEnd && l.ScopeEnd > l.ScopeStart {
 				add(Target{l, f})
 			}
+		}
+		for len(lrs) > 0 && lrs[0].pos >= declBodyPos(d) {
+			for _, m := range r.receiverMembers(f, lrs[0].T, "") {
+				add(m)
+			}
+			lrs = lrs[1:]
 		}
 		for _, group := range [][]*kotlin.Decl{d.Params, d.ContextParams, d.TypeParams} {
 			for _, p := range group {
@@ -907,6 +935,11 @@ func (r *Resolver) Visible(f *File, off int) []Target {
 					}
 				}
 			}
+		}
+	}
+	for _, lr := range lrs {
+		for _, m := range r.receiverMembers(f, lr.T, "") {
+			add(m)
 		}
 	}
 	for _, d := range f.AST.Decls {
@@ -1060,6 +1093,17 @@ func (r *Resolver) smartCastTypes(f *File, j int) []string {
 	var out []string
 	for k := j - 1; k >= 0 && code[k].Start >= start; k-- {
 		t := code[k]
+		// `assertIs<T>(x)`, `check<T>(x)`: contracts that cast x to the explicit type argument
+		if t.Kind == kotlin.Ident && t.Text == code[j].Text && k >= 3 && code[k-1].Kind == kotlin.LParen &&
+			code[k-2].Kind == kotlin.Op && code[k-2].Text == ">" {
+			if lt := matchAngleBack(code, k-2); lt > 0 {
+				for _, ta := range r.parseTypeArgs(f, lt, k-2) {
+					if ta.Name != "" {
+						out = append(out, ta.Name)
+					}
+				}
+			}
+		}
 		if t.Kind == kotlin.Keyword && (t.Text == "is" || t.Text == "as" || t.Text == "as?") && k+1 < len(code) {
 			// collect dotted type name
 			var b strings.Builder
