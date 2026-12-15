@@ -385,6 +385,17 @@ func (r *Resolver) UnresolvedMember(f *File, j int) bool {
 	if name == "" || name == "class" || anyMembers[name] {
 		return false
 	}
+	for k := j - 2; k >= 0 && code[k].Kind == kotlin.Ident; k -= 2 {
+		// an import alias (or the root of a chain starting at one): members unknown
+		for _, im := range f.AST.Imports {
+			if im.Alias != "" && im.Alias == strings.Trim(code[k].Text, "`") {
+				return false
+			}
+		}
+		if k < 2 || code[k-1].Kind != kotlin.Op || (code[k-1].Text != "." && code[k-1].Text != "?.") {
+			break
+		}
+	}
 	ref, ok := r.certain(f, j-2, 0)
 	if !ok || generatedName(name) {
 		return false
@@ -476,10 +487,109 @@ func (r *Resolver) UnresolvedName(f *File, j int) bool {
 			return false // lambda parameters the parser did not model
 		}
 	}
+	for _, im := range f.AST.Imports {
+		if !im.Star && im.Name() == name {
+			return false // introduced by an import (possibly under an alias)
+		}
+	}
 	if len(r.Lookup(f, t.Start, name)) > 0 {
 		return false
 	}
+	if t.Kind == kotlin.Ident && r.inReceiverLambda(f, j) {
+		return false // may be a member of an implicit receiver we cannot see (builder DSLs)
+	}
 	return true
+}
+
+// inReceiverLambda reports whether code token j sits inside a lambda passed to a call whose
+// parameter may be a function with receiver (`apply {}`, `copy {}`, generated builders) or
+// to a callee we cannot resolve: unqualified names there can be members of that receiver.
+func (r *Resolver) inReceiverLambda(f *File, j int) bool {
+	code := f.Code()
+	bodies := map[int]bool{}
+	f.AST.Walk(func(d *kotlin.Decl) bool {
+		if d.BodyStart >= 0 && d.Kind != kotlin.KindLocalVariable && d.Kind != kotlin.KindProperty && !d.Implicit {
+			bodies[d.BodyStart] = true
+		}
+		return true
+	})
+	depth := 0
+	for k := j - 1; k >= 0; k-- {
+		switch code[k].Kind {
+		case kotlin.RBrace, kotlin.TemplateEnd:
+			depth++
+		case kotlin.LBrace, kotlin.TemplateStart:
+			if depth > 0 {
+				depth--
+				continue
+			}
+			if code[k].Kind == kotlin.LBrace && r.lambdaMayHaveReceiver(f, k, bodies) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *Resolver) lambdaMayHaveReceiver(f *File, k int, bodies map[int]bool) bool {
+	code := f.Code()
+	if k == 0 || bodies[code[k].Start] {
+		return false
+	}
+	prev := code[k-1]
+	callee := -1
+	switch {
+	case prev.Kind == kotlin.Ident:
+		callee = k - 1
+	case prev.Kind == kotlin.RParen:
+		open := matchBack(code, k-1)
+		if open <= 0 {
+			return true
+		}
+		b := code[open-1]
+		if b.Kind == kotlin.Keyword || b.Kind == kotlin.Ident && b.Text == "when" {
+			return false // if/while/for/when/catch header
+		}
+		if b.Kind == kotlin.Ident {
+			callee = open - 1
+		} else if b.Kind == kotlin.Op && b.Text == ">" {
+			if lt := matchAngleBack(code, open-1); lt > 0 && code[lt-1].Kind == kotlin.Ident {
+				callee = lt - 1
+			}
+		} else {
+			return true
+		}
+	case prev.Kind == kotlin.Op && prev.Text == ">":
+		if lt := matchAngleBack(code, k-1); lt > 0 && code[lt-1].Kind == kotlin.Ident {
+			callee = lt - 1
+		}
+	default:
+		return false // `= {`, `-> {`, `else {`, ...: a plain block or lambda value
+	}
+	if callee < 0 {
+		return true
+	}
+	targets := r.resolveIdentAt(f, callee)
+	if len(targets) == 0 {
+		return true
+	}
+	for _, tg := range targets {
+		d := tg.Decl
+		if d.Kind == kotlin.KindClass || d.Kind == kotlin.KindObject {
+			return true // constructor / unknown invoke
+		}
+		if d.Kind != kotlin.KindFunction && d.Kind != kotlin.KindConstructor {
+			return true
+		}
+		if len(d.Params) == 0 {
+			return true
+		}
+		last := d.Params[len(d.Params)-1].Type
+		if !strings.Contains(last, "->") || strings.Contains(last, ".(") || isTypeParam(d, BaseType(last)) {
+			return true
+		}
+	}
+	return false
 }
 
 // ImportsResolved reports whether every import of f names something the index knows.

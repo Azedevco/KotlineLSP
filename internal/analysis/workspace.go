@@ -338,6 +338,17 @@ func (w *Workspace) LoadDir(root string, limit int) int {
 			w.mu.Unlock()
 			return nil
 		}
+		if strings.HasSuffix(path, ".proto") {
+			if data, err := os.ReadFile(path); err == nil {
+				w.mu.Lock()
+				for _, name := range ProtoNames(string(data)) {
+					w.javaNames[name] = true
+				}
+				w.gen++
+				w.mu.Unlock()
+			}
+			return nil
+		}
 		if !strings.HasSuffix(path, ".kt") && !strings.HasSuffix(path, ".kts") {
 			return nil
 		}
