@@ -27,12 +27,14 @@ type CallProblem struct {
 type callIndex struct {
 	funs    map[string][]Target
 	classes map[string][]Target
+	lib     bool                // built from library stubs: parameters and locals are not recorded
+	member  map[string]bool     // library member properties/objects/nested types (qualified calls only)
 	other   map[string]bool     // non-top-level properties, parameters, locals, ... (anything callable via invoke)
 	topOth  map[string][]Target // top-level properties, objects, type aliases, ... (subject to imports)
 }
 
-func newCallIndex() *callIndex {
-	return &callIndex{funs: map[string][]Target{}, classes: map[string][]Target{}, other: map[string]bool{},
+func newCallIndex(lib bool) *callIndex {
+	return &callIndex{lib: lib, member: map[string]bool{}, funs: map[string][]Target{}, classes: map[string][]Target{}, other: map[string]bool{},
 		topOth: map[string][]Target{}}
 }
 
@@ -62,6 +64,14 @@ func (c *callIndex) add(d *kotlin.Decl, f *File) {
 }
 
 func (c *callIndex) markOther(d *kotlin.Decl, f *File) {
+	if c.lib && (d.Kind == kotlin.KindParameter || d.Kind == kotlin.KindLocalVariable || d.Kind == kotlin.KindLambdaParam ||
+		d.Kind == kotlin.KindTypeParameter) {
+		return
+	}
+	if c.lib && d.Parent != nil {
+		c.member[d.Name] = true
+		return
+	}
 	if d.Parent == nil {
 		c.topOth[d.Name] = append(c.topOth[d.Name], Target{d, f})
 	} else {
@@ -115,12 +125,12 @@ func (r *Resolver) visibleClass(f *File, off int, t Target) bool {
 
 // blocked reports whether a non-function declaration named name (a property, parameter, local,
 // object, ...) may be what a call `name(...)` invokes.
-func (r *Resolver) blocked(f *File, name string, cis ...*callIndex) bool {
+func (r *Resolver) blocked(f *File, name string, qualified bool, cis ...*callIndex) bool {
 	for _, ci := range cis {
 		if ci == nil {
 			continue
 		}
-		if ci.other[name] {
+		if ci.other[name] || qualified && ci.member[name] {
 			return true
 		}
 		for _, t := range ci.topOth[name] {
@@ -132,8 +142,8 @@ func (r *Resolver) blocked(f *File, name string, cis ...*callIndex) bool {
 	return false
 }
 
-func buildCallIndex(files []*File) *callIndex {
-	c := newCallIndex()
+func buildCallIndex(files []*File, lib bool) *callIndex {
+	c := newCallIndex(lib)
 	for _, f := range files {
 		f.AST.Walk(func(d *kotlin.Decl) bool {
 			c.add(d, f)
@@ -163,7 +173,7 @@ func (r *Resolver) callIndexes() (ws, lib *callIndex) {
 			files = append(files, f)
 		}
 		w.mu.RUnlock()
-		callIdxCache.libCI = buildCallIndex(files)
+		callIdxCache.libCI = buildCallIndex(files, true)
 		callIdxCache.lib = r.idx.lib
 	}
 	if callIdxCache.ws != r.idx {
@@ -176,7 +186,7 @@ func (r *Resolver) callIndexes() (ws, lib *callIndex) {
 			}
 		}
 		w.mu.RUnlock()
-		callIdxCache.wsCI = buildCallIndex(files)
+		callIdxCache.wsCI = buildCallIndex(files, false)
 		callIdxCache.ws = r.idx
 	}
 	lib = callIdxCache.libCI
@@ -550,6 +560,24 @@ var noCheckNames = map[string]bool{
 	"let": true, "run": true, "apply": true, "also": true, "with": true, "to": true, "lazy": true,
 }
 
+// javaLangNames are java.lang types (implicitly imported) whose constructors cannot be seen when
+// no platform jar is indexed.
+var javaLangNames = map[string]bool{"Object": true, "StringBuilder": true, "StringBuffer": true, "Thread": true,
+	"Runnable": true, "Math": true, "System": true, "Integer": true, "Long": true, "Double": true, "Float": true,
+	"Short": true, "Byte": true, "Character": true, "Boolean": true, "Number": true, "String": true, "Class": true,
+	"ThreadLocal": true, "ProcessBuilder": true, "StackTraceElement": true, "Throwable": true, "Void": true,
+	"Enum": true, "Iterable": true, "Record": true}
+
+// platformIndexed reports whether java.lang is among the indexed libraries.
+func (r *Resolver) platformIndexed() bool {
+	for _, t := range r.idx.typesOf("Thread") {
+		if r.W.IsLibrary(t.File) && r.W.PackageOf(t.File) == "java.lang" {
+			return true
+		}
+	}
+	return false
+}
+
 func hasNewline(src string, a, b int) bool {
 	if a < 0 || b > len(src) || a >= b {
 		return false
@@ -558,7 +586,14 @@ func hasNewline(src string, a, b int) bool {
 }
 
 // CallChecks reports argument-count, named-argument and literal type problems in f.
-func (r *Resolver) CallChecks(f *File) []CallProblem {
+func (r *Resolver) CallChecks(f *File) []CallProblem { return r.callChecks(f, false) }
+
+// CallChecksNoStdlib is the variant for projects whose dependencies are not indexed (no stdlib
+// stubs): only calls of capitalized names (constructors and factory functions) are judged, since
+// a lowercase name may be a standard library function we cannot see.
+func (r *Resolver) CallChecksNoStdlib(f *File) []CallProblem { return r.callChecks(f, true) }
+
+func (r *Resolver) callChecks(f *File, limited bool) []CallProblem {
 	if len(f.AST.Errors) > 0 || f.AST.Script || r.W.IsLibrary(f) || r.W.IsBuiltin(f) {
 		return nil
 	}
@@ -574,6 +609,7 @@ func (r *Resolver) CallChecks(f *File) []CallProblem {
 		unresolvedImports[im.Name()] = true
 	}
 	var out []CallProblem
+	platform := r.platformIndexed()
 	wsCI, libCI := r.callIndexes()
 	code := f.Code()
 	src := f.AST.Src
@@ -585,7 +621,11 @@ func (r *Resolver) CallChecks(f *File) []CallProblem {
 			continue
 		}
 		name := strings.Trim(t.Text, "`")
-		if noCheckNames[name] || unresolvedImports[name] || f.DeclAtName(t.Start) != nil {
+		if limited && (!isUpper(name) || IsQualified(code, j)) {
+			continue
+		}
+		if !platform && (javaLangNames[name] || strings.HasSuffix(name, "Exception") || strings.HasSuffix(name, "Error")) ||
+			noCheckNames[name] || kotlin.Modifiers[name] || softNames[name] || unresolvedImports[name] || f.DeclAtName(t.Start) != nil {
 			continue
 		}
 		if ps := r.checkCall(f, code, j, name, wsCI, libCI); len(ps) > 0 {
@@ -596,7 +636,9 @@ func (r *Resolver) CallChecks(f *File) []CallProblem {
 			out = append(out, ps...)
 		}
 	}
-	out = append(out, r.initializerChecks(f)...)
+	if !limited {
+		out = append(out, r.initializerChecks(f)...)
+	}
 	return out
 }
 
@@ -773,6 +815,13 @@ func (r *Resolver) unqualifiedCandidates(f *File, off int, name string, wsCI, li
 	}
 	// implicit receivers: members inherited from classes we cannot see
 	for _, d := range Enclosing(f, off) {
+		if IsClassLike(d) {
+			for _, m := range r.Members(Target{d, f}) {
+				if m.Decl.Name == name && m.Decl.Kind != kotlin.KindFunction {
+					return nil, false
+				}
+			}
+		}
 		if IsClassLike(d) && !r.complete(Target{d, f}, 0, map[*kotlin.Decl]bool{}) {
 			return nil, false
 		}
@@ -788,7 +837,7 @@ func (r *Resolver) unqualifiedCandidates(f *File, off int, name string, wsCI, li
 			}
 		}
 	}
-	if r.blocked(f, name, wsCI, libCI) {
+	if r.blocked(f, name, false, wsCI, libCI) {
 		return nil, false
 	}
 	var cands []candidate
@@ -832,7 +881,7 @@ func (r *Resolver) qualifiedCandidates(f *File, code []kotlin.Token, j int, name
 	if code[j-2].Kind == kotlin.Ident && len(r.smartCastTypes(f, j-2)) > 0 {
 		return nil, false
 	}
-	if r.blocked(f, name, wsCI, libCI) {
+	if r.blocked(f, name, true, wsCI, libCI) {
 		// a property of that name may be a function value with `invoke`
 		return nil, false
 	}

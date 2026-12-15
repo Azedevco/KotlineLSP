@@ -331,12 +331,16 @@ func isAssignOp(s string) bool {
 
 // callDiagnostics reports wrong argument counts, unknown named arguments and literal type mismatches.
 func (s *Server) callDiagnostics(f *analysis.File) []Diagnostic {
-	if !s.libsReady || !s.platform || strings.HasSuffix(f.URI, ".kts") || s.ws.IsLibrary(f) || s.ws.IsBuiltin(f) {
+	if strings.HasSuffix(f.URI, ".kts") || s.ws.IsLibrary(f) || s.ws.IsBuiltin(f) {
 		return nil
 	}
 	r := s.ws.NewResolver()
 	var out []Diagnostic
-	for _, p := range r.CallChecks(f) {
+	checks := r.CallChecksNoStdlib // dependencies not indexed: only judge capitalized callees
+	if s.libsReady {
+		checks = r.CallChecks
+	}
+	for _, p := range checks(f) {
 		out = append(out, Diagnostic{Range: f.Doc.Range(p.Start, p.End), Severity: SevError, Source: "kotlin", Code: p.Code, Message: p.Message})
 	}
 	return out

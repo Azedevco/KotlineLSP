@@ -318,3 +318,26 @@ fun u() {
 		}
 	}
 }
+
+func TestCallNoStdlibAndModifiers(t *testing.T) {
+	w := New()
+	src := callDecls + `fun u() { two(1); Box(); Make() }
+fun Make(a: Int) {}
+fun v(cb: suspend (Int, Int) -> Unit, x: Thread) { Thread(1, 2) }
+`
+	f := w.Update(text.New("file:///n.kt", 1, src), true)
+	var got []string
+	for _, p := range w.NewResolver().CallChecksNoStdlib(f) {
+		got = append(got, p.Code+":"+f.Doc.Text[p.Start:p.End])
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != "NO_VALUE_FOR_PARAMETER:),NO_VALUE_FOR_PARAMETER:)" {
+		t.Errorf("limited mode: %v", got)
+	}
+	// `suspend (` in a function type is not a call
+	if g := callProblems(`package p
+fun f(cb: suspend (Int, Int) -> Unit) {}
+fun suspend(a: Int) {}`); len(g) != 0 {
+		t.Errorf("suspend: %v", g)
+	}
+}
