@@ -64,6 +64,7 @@ func (s *Server) loadClasspath(cp *deps.Classpath, logf func(string, ...any)) {
 	}
 	logf("indexing %d library packages", len(srcs))
 	s.ws.SetLibraries(srcs)
+	s.startDocs(cp.Jars, s.logger.Printf)
 	platform := cp.Android != ""
 	stdlib := false
 	for _, l := range cp.Libraries {
