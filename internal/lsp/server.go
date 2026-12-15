@@ -4,11 +4,13 @@ package lsp
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/Azedevco/KotlineLSP/internal/kdoc"
 	"io"
 	"log"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Azedevco/KotlineLSP/internal/analysis"
 	"github.com/Azedevco/KotlineLSP/internal/jsonrpc"
@@ -41,6 +43,7 @@ type Server struct {
 	libsReady   bool        // library stubs are indexed
 	platform    bool        // a platform jar (android.jar) is on the classpath
 	reqID       int
+	docs        atomic.Pointer[kdoc.Store] // library documentation from -sources.jar
 }
 
 // NewServer creates a server speaking over r/w.
