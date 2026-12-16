@@ -150,7 +150,7 @@ func (p *parser) parseFile() {
 	f := p.file
 	// file annotations: @file:JvmName("x")
 	for p.at("@") && p.peek(1).Is("file") && p.peek(2).Is(":") {
-		p.parseAnnotation()
+		f.Annotations = append(f.Annotations, p.parseAnnotation())
 	}
 	if p.at("package") {
 		p.next()

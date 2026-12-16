@@ -150,3 +150,50 @@ func TestStrayCommaInBlock(t *testing.T) {
 		}
 	}
 }
+
+func missingCommaCount(src string) int {
+	n := 0
+	for _, e := range Parse(src, false).Errors {
+		if e.Code == CodeMissingComma {
+			n++
+		}
+	}
+	return n
+}
+
+func TestMissingArgumentComma(t *testing.T) {
+	bad := []string{
+		"fun f() { TopAppBar(title = { Text(\"Oxu\") }\n    actions = { }) }\n",
+		"fun f() { g(a = 1\n b = 2) }\n",
+		"fun f() { g(a = x b = 2) }\n",
+		"fun f() { g(\"a\"\n \"b\") }\n",
+		"fun f() { g(h(1)\n 2) }\n",
+	}
+	for _, src := range bad {
+		if n := missingCommaCount(src); n != 1 {
+			t.Errorf("%q: %d errors, want 1", src, n)
+		}
+	}
+	good := []string{
+		"fun f() { g(a = 1,\n b = 2) }\n",
+		"fun f() { g(a = 1, b = 2,) }\n",
+		"fun f() { g(a\n .b) }\n",
+		"fun f() { g(x +\n 1) }\n",
+		"fun f() { g(if (c) 1\n else 2) }\n",
+		"fun f() { g(a == b) }\n",
+		"fun f() { g { x = 1 } }\n",
+		"fun f() { g(h { x = 1\n y = 2 }) }\n",
+		"fun f() { if (a) b = 1 }\n",
+		"fun f() { while (x) y = 2 }\n",
+		"@A(x = 1) fun f() {}\n",
+		"fun f(a: Int = 1\n, b: Int = 2) {}\n",
+		"class C(val a: Int = 1, b: Int = 2)\n",
+		"fun f() { g(\"a\" +\n \"b\") }\n",
+		"fun f() { for (i in 0 until n) x = i }\n",
+	}
+	for _, src := range good {
+		if n := missingCommaCount(src); n != 0 {
+			t.Errorf("%q: %d errors, want 0", src, n)
+		}
+	}
+}

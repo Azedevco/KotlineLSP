@@ -47,6 +47,7 @@ func (s *Server) diagnostics(f *analysis.File) []Diagnostic {
 	out = append(out, s.unresolvedDiagnostics(f)...)
 	out = append(out, s.callDiagnostics(f)...)
 	out = append(out, s.unsafeCallDiagnostics(f)...)
+	out = append(out, s.optInDiagnostics(f)...)
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i].Range.Start, out[j].Range.Start
 		if a.Line != b.Line {
@@ -360,6 +361,25 @@ func (s *Server) callDiagnostics(f *analysis.File) []Diagnostic {
 	}
 	for _, p := range checks(f) {
 		out = append(out, Diagnostic{Range: f.Doc.Range(p.Start, p.End), Severity: SevError, Source: "kotlin", Code: p.Code, Message: p.Message})
+	}
+	return out
+}
+
+// optInDiagnostics reports uses of experimental APIs (declarations marked with an @RequiresOptIn
+// annotation) without opt-in. It waits until the build's project-wide opt-ins are known.
+func (s *Server) optInDiagnostics(f *analysis.File) []Diagnostic {
+	if !s.optInKnown || strings.HasSuffix(f.URI, ".kts") || s.ws.IsLibrary(f) || s.ws.IsBuiltin(f) {
+		return nil
+	}
+	var out []Diagnostic
+	r := s.ws.NewResolver()
+	for _, p := range r.OptInChecks(f, !s.libsReady) {
+		sev := SevError
+		if p.Warning {
+			sev = SevWarning
+		}
+		out = append(out, Diagnostic{Range: f.Doc.Range(p.Start, p.End), Severity: sev, Source: "kotlin", Code: p.Code, Message: p.Message,
+			Data: map[string]string{"optInMarker": p.Marker}})
 	}
 	return out
 }

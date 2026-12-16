@@ -3,6 +3,18 @@ package kotlin
 // CodeAdjacentOperands is the diagnostic code for two operands with nothing between them.
 const CodeAdjacentOperands = "SYNTAX_ADJACENT_OPERANDS"
 
+// CodeMissingComma is the diagnostic code for two arguments without a comma between them.
+const CodeMissingComma = "SYNTAX_MISSING_COMMA"
+
+// endsArg reports whether t can end an argument expression.
+func endsArg(t ptok) bool {
+	switch t.Kind {
+	case RParen, RBracket, RBrace, Ident:
+		return true
+	}
+	return isLiteralEnd(t.Kind)
+}
+
 type adjFrame struct {
 	kind  Kind // LParen, LBracket, LBrace, TemplateStart
 	skip  bool // condition / annotation arguments: nothing is checked inside
@@ -92,6 +104,18 @@ func checkAdjacentOperands(toks []ptok, f *File) {
 					f.Errors = append(f.Errors, Error{Start: t.Start, End: t.End, Code: CodeAdjacentOperands,
 						Msg: "Syntax error: unexpected '" + t.Text + "' after '" + prev.Text + "'"})
 				}
+			}
+		}
+
+		// a missing comma between arguments: `f(a = 1` NL `b = 2)` or `f("a"` NL `"b")`
+		if i > 0 && !inSkip() && len(stack) > 0 && stack[len(stack)-1].kind == LParen && !stack[len(stack)-1].skip &&
+			!(hdr && len(stack) > hdrDepth) && endsArg(prev) && i+1 < len(toks) {
+			n := toks[i+1]
+			named := t.Kind == Ident && n.Kind == Op && n.Text == "=" && !SoftKeywords[t.Text]
+			lit := t.NL && isLiteralStart(t.Kind) && (isLiteralEnd(prev.Kind) || prev.Kind == RParen || prev.Kind == RBrace)
+			if named || lit {
+				f.Errors = append(f.Errors, Error{Start: t.Start, End: t.End, Code: CodeMissingComma,
+					Msg: "Syntax error: expecting ',' before '" + t.Text + "'"})
 			}
 		}
 

@@ -224,11 +224,19 @@ func Generate(jar string) ([]Package, error) {
 			p.children = append(p.children, n)
 		}
 	}
+	markers := map[string]bool{}
+	for _, n := range nodes {
+		for _, a := range n.cls.Annotations {
+			if isRequiresOptIn(a.Type) {
+				markers[n.internal] = true
+			}
+		}
+	}
 	byPkg := map[string]*stubWriter{}
 	writer := func(pkg string) *stubWriter {
 		w, ok := byPkg[pkg]
 		if !ok {
-			w = &stubWriter{pkg: pkg, imports: map[string]bool{}}
+			w = &stubWriter{pkg: pkg, imports: map[string]bool{}, markers: markers}
 			byPkg[pkg] = w
 		}
 		return w
@@ -239,7 +247,7 @@ func Generate(jar string) ([]Package, error) {
 		w.class(n, 0)
 	}
 	for _, bp := range builtinPkgs {
-		writer(bp.pkg).facade(bp.p)
+		writer(bp.pkg).facade(bp.p, nil)
 	}
 	sort.Slice(facades, func(i, j int) bool { return facades[i].Name < facades[j].Name })
 	for _, c := range facades {
@@ -255,7 +263,7 @@ func Generate(jar string) ([]Package, error) {
 			pkg = strings.ReplaceAll(c.Kotlin.PN, "/", ".")
 		}
 		w := writer(pkg)
-		w.facade(p)
+		w.facade(p, c.Methods)
 	}
 	var out []Package
 	for pkg, w := range byPkg {
@@ -272,7 +280,9 @@ type stubWriter struct {
 	pkg     string
 	imports map[string]bool
 	body    strings.Builder
-	tps     []map[int]string // type parameter scopes (Kotlin ids)
+	tps     []map[int]string   // type parameter scopes (Kotlin ids)
+	markers map[string]bool    // internal names of opt-in marker classes of the jar
+	methods []classfile.Member // compiled methods of the class or facade being written (annotations)
 }
 
 func (w *stubWriter) source() string {
@@ -498,6 +508,10 @@ func (w *stubWriter) function(depth int, fn classfile.Function, inInterface bool
 	if !visible(fn.Flags) || !validName(fn.Name) || fn.Flags.MemberKind() == 1 {
 		return
 	}
+	as := w.methodAnnotations(fn)
+	if hiddenAnnotations(as) {
+		return
+	}
 	w.pushTypeParams(fn.TypeParams)
 	defer w.pop()
 	var mods []string
@@ -529,11 +543,15 @@ func (w *stubWriter) function(depth int, fn classfile.Function, inInterface bool
 		s += r + "."
 	}
 	s += ident(fn.Name) + "(" + w.params(fn.Params) + "): " + w.ktype(fn.Return)
-	w.line(depth, s)
+	w.line(depth, w.annotations(as)+s)
 }
 
 func (w *stubWriter) property(depth int, p classfile.Property) {
 	if !visible(p.Flags) || !validName(p.Name) || p.Flags.MemberKind() == 1 {
+		return
+	}
+	as := w.propertyAnnotationList(p)
+	if hiddenAnnotations(as) {
 		return
 	}
 	w.pushTypeParams(p.TypeParams)
@@ -565,7 +583,7 @@ func (w *stubWriter) property(depth int, p classfile.Property) {
 		s += r + "."
 	}
 	s += ident(p.Name) + ": " + w.ktype(p.Return)
-	w.line(depth, s)
+	w.line(depth, w.annotations(as)+s)
 }
 
 func (w *stubWriter) typeAlias(depth int, a classfile.TypeAlias) {
@@ -581,7 +599,9 @@ func (w *stubWriter) typeAlias(depth int, a classfile.TypeAlias) {
 	w.line(depth, "typealias "+ident(a.Name)+w.typeParams(a.TypeParams)+" = "+w.ktype(t))
 }
 
-func (w *stubWriter) facade(p *classfile.KPackage) {
+func (w *stubWriter) facade(p *classfile.KPackage, methods []classfile.Member) {
+	w.methods = methods
+	defer func() { w.methods = nil }()
 	for _, a := range p.TypeAliases {
 		w.typeAlias(0, a)
 	}
@@ -603,6 +623,9 @@ func (w *stubWriter) class(n *node, depth int) {
 
 func (w *stubWriter) kotlinClass(n *node, depth int) {
 	kc := n.kc
+	savedMethods := w.methods
+	w.methods = n.cls.Methods
+	defer func() { w.methods = savedMethods }()
 	w.pushTypeParams(kc.TypeParams)
 	defer w.pop()
 	var mods []string
@@ -674,7 +697,7 @@ func (w *stubWriter) kotlinClass(n *node, depth int) {
 	if len(supers) > 0 {
 		head += " : " + strings.Join(supers, ", ")
 	}
-	w.line(depth, head+" {")
+	w.line(depth, w.annotations(n.cls.Annotations)+head+" {")
 	if len(kc.EnumEntries) > 0 {
 		names := make([]string, 0, len(kc.EnumEntries))
 		for _, e := range kc.EnumEntries {
@@ -892,15 +915,16 @@ func (w *stubWriter) javaMethod(depth int, m classfile.Member, ctor bool) {
 	if m.Access&classfile.AccProtected != 0 {
 		prot = "protected "
 	}
+	an := w.annotations(m.Annotations)
 	if ctor {
-		w.line(depth, prot+"constructor("+strings.Join(ps, ", ")+")")
+		w.line(depth, an+prot+"constructor("+strings.Join(ps, ", ")+")")
 		return
 	}
 	s := prot + "fun "
 	if tps != "" {
 		s += tps + " "
 	}
-	w.line(depth, s+ident(m.Name)+"("+strings.Join(ps, ", ")+"): "+ret)
+	w.line(depth, an+s+ident(m.Name)+"("+strings.Join(ps, ", ")+"): "+ret)
 	// Kotlin synthetic property for Java getters: getFoo() -> foo, isFoo() -> isFoo
 	if len(params) == 0 && ret != "Unit" && m.Access&classfile.AccStatic == 0 {
 		prop := ""
@@ -911,7 +935,7 @@ func (w *stubWriter) javaMethod(depth int, m classfile.Member, ctor bool) {
 			prop = m.Name
 		}
 		if prop != "" {
-			w.line(depth, prot+"val "+ident(prop)+": "+ret)
+			w.line(depth, an+prot+"val "+ident(prop)+": "+ret)
 		}
 	}
 }
@@ -948,7 +972,7 @@ func (w *stubWriter) javaField(depth int, f classfile.Member) {
 	if f.Access&classfile.AccProtected != 0 {
 		prot = "protected "
 	}
-	w.line(depth, prot+kw+" "+ident(f.Name)+": "+p.typ())
+	w.line(depth, w.annotations(f.Annotations)+prot+kw+" "+ident(f.Name)+": "+p.typ())
 }
 
 func (w *stubWriter) javaClass(n *node, depth int) {
@@ -1004,7 +1028,7 @@ func (w *stubWriter) javaClass(n *node, depth int) {
 	if len(supers) > 0 {
 		head += " : " + strings.Join(supers, ", ")
 	}
-	w.line(depth, head+" {")
+	w.line(depth, w.annotations(c.Annotations)+head+" {")
 	var statics []func()
 	if isEnum {
 		var entries []string

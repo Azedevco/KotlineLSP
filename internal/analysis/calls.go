@@ -31,11 +31,12 @@ type callIndex struct {
 	member  map[string]bool     // library member properties/objects/nested types (qualified calls only)
 	other   map[string]bool     // non-top-level properties, parameters, locals, ... (anything callable via invoke)
 	topOth  map[string][]Target // top-level properties, objects, type aliases, ... (subject to imports)
+	marked  map[string]bool     // names of functions/classes that may carry an opt-in marker (optin.go)
 }
 
 func newCallIndex(lib bool) *callIndex {
 	return &callIndex{lib: lib, member: map[string]bool{}, funs: map[string][]Target{}, classes: map[string][]Target{}, other: map[string]bool{},
-		topOth: map[string][]Target{}}
+		topOth: map[string][]Target{}, marked: map[string]bool{}}
 }
 
 var safeValueTypes = map[string]bool{"Int": true, "Long": true, "Short": true, "Byte": true, "Double": true, "Float": true,
@@ -49,8 +50,10 @@ func (c *callIndex) add(d *kotlin.Decl, f *File) {
 	switch d.Kind {
 	case kotlin.KindFunction:
 		c.funs[d.Name] = append(c.funs[d.Name], Target{d, f})
+		c.noteMarked(d)
 	case kotlin.KindClass:
 		c.classes[d.Name] = append(c.classes[d.Name], Target{d, f})
+		c.noteMarked(d)
 	case kotlin.KindConstructor, kotlin.KindInit:
 	case kotlin.KindProperty, kotlin.KindParameter, kotlin.KindLocalVariable:
 		t := strings.TrimSuffix(strings.ReplaceAll(d.Type, " ", ""), "?")
@@ -201,6 +204,7 @@ func (r *Resolver) callIndexes() (ws, lib *callIndex) {
 
 type candidate struct {
 	d       *kotlin.Decl
+	file    *File        // file declaring d
 	owner   *kotlin.Decl // class for constructors
 	params  []*kotlin.Decl
 	java    bool // library Java member: parameter names and nullability are unreliable
@@ -222,7 +226,7 @@ func isJavaParams(ps []*kotlin.Decl) bool {
 
 func (r *Resolver) funCandidate(t Target) candidate {
 	d := t.Decl
-	c := candidate{d: d, params: d.Params, label: funLabel(d)}
+	c := candidate{d: d, file: t.File, params: d.Params, label: funLabel(d)}
 	if t.File == r.W.builtins || d.HasModifier("expect") || d.HasModifier("actual") || hasAnno(d, "JvmOverloads") ||
 		len(d.ContextParams) > 0 {
 		c.unknown = true
@@ -331,12 +335,12 @@ func (r *Resolver) ctorCandidates(t Target) (out []candidate, unknown bool) {
 		}
 	}
 	if hasPrimaryCtor(d, t.File) {
-		out = append(out, candidate{d: d, owner: d, params: d.Params, label: ctorLabel(d, d.Params)})
+		out = append(out, candidate{d: d, file: t.File, owner: d, params: d.Params, label: ctorLabel(d, d.Params)})
 	} else if !lib && len(secondary) == 0 {
-		out = append(out, candidate{d: d, owner: d, label: ctorLabel(d, nil)})
+		out = append(out, candidate{d: d, file: t.File, owner: d, label: ctorLabel(d, nil)})
 	}
 	for _, s := range secondary {
-		out = append(out, candidate{d: s, owner: d, params: s.Params, label: ctorLabel(d, s.Params), java: lib && isJavaParams(s.Params)})
+		out = append(out, candidate{d: s, file: t.File, owner: d, params: s.Params, label: ctorLabel(d, s.Params), java: lib && isJavaParams(s.Params)})
 	}
 	if len(out) == 0 {
 		return nil, true
