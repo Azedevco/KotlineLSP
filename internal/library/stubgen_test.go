@@ -53,6 +53,33 @@ type member struct {
 	name, desc  string
 	signature   string
 	isDeprecate bool
+	annos       []annoSpec // RuntimeInvisibleAnnotations
+}
+
+// annoSpec is an annotation with an optional enum element (level = X).
+type annoSpec struct {
+	typ   string // internal name
+	level string
+}
+
+func writeAnnos(p *cpool, b *bytes.Buffer, as []annoSpec) {
+	var body bytes.Buffer
+	u2(&body, len(as))
+	for _, a := range as {
+		u2(&body, p.utf8("L"+a.typ+";"))
+		if a.level == "" {
+			u2(&body, 0)
+			continue
+		}
+		u2(&body, 1)
+		u2(&body, p.utf8("level"))
+		body.WriteByte('e')
+		u2(&body, p.utf8("Lkotlin/RequiresOptIn$Level;"))
+		u2(&body, p.utf8(a.level))
+	}
+	u2(b, p.utf8("RuntimeInvisibleAnnotations"))
+	binary.Write(b, binary.BigEndian, uint32(body.Len()))
+	b.Write(body.Bytes())
 }
 
 type classSpec struct {
@@ -61,6 +88,7 @@ type classSpec struct {
 	super      string
 	interfaces []string
 	signature  string
+	annos      []annoSpec
 	fields     []member
 	methods    []member
 }
@@ -81,26 +109,42 @@ func buildClass(c classSpec) []byte {
 			u2(&b, int(m.access))
 			u2(&b, p.utf8(m.name))
 			u2(&b, p.utf8(m.desc))
+			n := 0
 			if m.signature != "" {
-				u2(&b, 1)
+				n++
+			}
+			if len(m.annos) > 0 {
+				n++
+			}
+			u2(&b, n)
+			if m.signature != "" {
 				u2(&b, p.utf8("Signature"))
 				binary.Write(&b, binary.BigEndian, uint32(2))
 				u2(&b, p.utf8(m.signature))
-			} else {
-				u2(&b, 0)
+			}
+			if len(m.annos) > 0 {
+				writeAnnos(p, &b, m.annos)
 			}
 		}
 		return b.Bytes()
 	}
 	fields, methods := writeMembers(c.fields), writeMembers(c.methods)
 	var attrs bytes.Buffer
+	nattr := 0
 	if c.signature != "" {
-		u2(&attrs, 1)
+		nattr++
+	}
+	if len(c.annos) > 0 {
+		nattr++
+	}
+	u2(&attrs, nattr)
+	if c.signature != "" {
 		u2(&attrs, p.utf8("Signature"))
 		binary.Write(&attrs, binary.BigEndian, uint32(2))
 		u2(&attrs, p.utf8(c.signature))
-	} else {
-		u2(&attrs, 0)
+	}
+	if len(c.annos) > 0 {
+		writeAnnos(p, &attrs, c.annos)
 	}
 	var out bytes.Buffer
 	binary.Write(&out, binary.BigEndian, uint32(0xCAFEBABE))
@@ -362,5 +406,69 @@ func TestGenerateKotlinBuiltins(t *testing.T) {
 	col := pkgSource(t, pkgs, "kotlin.collections")
 	if !strings.Contains(col, "interface List<out E>") {
 		t.Errorf("List stub missing")
+	}
+}
+
+// TestStubAnnotations: opt-in markers (and what they mark) survive into the stubs; unrelated
+// annotations do not.
+func TestStubAnnotations(t *testing.T) {
+	marker := buildClass(classSpec{
+		access: pub | iface | abs | 0x2000, name: "com/example/ExperimentalThing", super: "java/lang/Object",
+		interfaces: []string{"java/lang/annotation/Annotation"},
+		annos:      []annoSpec{{typ: "kotlin/RequiresOptIn", level: "WARNING"}},
+	})
+	other := buildClass(classSpec{
+		access: pub | iface | abs | 0x2000, name: "com/example/Plain", super: "java/lang/Object",
+		interfaces: []string{"java/lang/annotation/Annotation"},
+	})
+	user := buildClass(classSpec{
+		access: pub | super, name: "com/example/Widget", super: "java/lang/Object",
+		annos: []annoSpec{{typ: "com/example/ExperimentalThing"}},
+		methods: []member{
+			{access: pub, name: "risky", desc: "()V", annos: []annoSpec{{typ: "com/example/ExperimentalThing"}, {typ: "com/example/Plain"}}},
+			{access: pub, name: "safe", desc: "()V", annos: []annoSpec{{typ: "com/example/Plain"}}},
+		},
+	})
+	jar := buildJar(t, map[string][]byte{
+		"com/example/ExperimentalThing.class": marker, "com/example/Plain.class": other, "com/example/Widget.class": user})
+	pkgs, err := Generate(jar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := pkgSource(t, pkgs, "com.example")
+	for _, want := range []string{
+		"@kotlin.RequiresOptIn(level = WARNING) annotation class ExperimentalThing",
+		"@com.example.ExperimentalThing open class Widget",
+		"@com.example.ExperimentalThing fun risky()",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("stub missing %q:\n%s", want, src)
+		}
+	}
+	if strings.Contains(src, "Plain fun") || strings.Contains(src, "@com.example.Plain") {
+		t.Errorf("unrelated annotation emitted:\n%s", src)
+	}
+}
+
+func TestGenerateMaterial3Annotations(t *testing.T) {
+	jar := cached(t, "maven/androidx/compose/material3/material3-android/*/*.classes.jar")
+	pkgs, err := Generate(jar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := pkgSource(t, pkgs, "androidx.compose.material3")
+	for _, want := range []string{
+		"@kotlin.RequiresOptIn",
+		"annotation class ExperimentalMaterial3Api",
+		"@androidx.compose.material3.ExperimentalMaterial3Api fun ",
+		"@androidx.compose.material3.ExperimentalMaterial3Api class SheetState(",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("material3 stub missing %q", want)
+		}
+	}
+	// hidden-deprecated overloads (kept for binary compatibility) are not visible to callers
+	if n := strings.Count(src, "fun TopAppBar("); n != 1 {
+		t.Errorf("TopAppBar overloads = %d, want only the visible one", n)
 	}
 }

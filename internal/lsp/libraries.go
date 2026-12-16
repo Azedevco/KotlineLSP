@@ -20,6 +20,7 @@ func (s *Server) startLibraries(dir string) {
 	}
 	root := deps.FindRoot(dir)
 	if root == "" {
+		s.optInKnown = true // not a Gradle build: no project-wide opt-ins
 		return
 	}
 	s.libRoot = root
@@ -64,6 +65,8 @@ func (s *Server) loadClasspath(cp *deps.Classpath, logf func(string, ...any)) {
 		srcs[i] = analysis.LibSource{Path: st.Path, Source: st.Source}
 	}
 	logf("indexing %d library packages", len(srcs))
+	optIn := deps.FindOptIns(cp.Root)
+	s.ws.SetGlobalOptIns(optIn.Markers, optIn.All)
 	s.ws.SetLibraries(srcs)
 	s.startDocs(cp.Jars, s.logger.Printf)
 	stdlib := false
@@ -73,6 +76,7 @@ func (s *Server) loadClasspath(cp *deps.Classpath, logf func(string, ...any)) {
 		}
 	}
 	s.tasks <- func() {
+		s.optInKnown = true
 		s.libsReady = stdlib
 		s.refreshOpenDiagnostics()
 	}
@@ -107,8 +111,12 @@ func (s *Server) endProgress(token, msg string) {
 func (s *Server) loadLibrariesSync(dir string, logf func(string, ...any)) {
 	root := deps.FindRoot(dir)
 	if root == "" {
+		s.optInKnown = true
 		return
 	}
+	optIn := deps.FindOptIns(root)
+	s.ws.SetGlobalOptIns(optIn.Markers, optIn.All)
+	s.optInKnown = true
 	cp, err := deps.Sync(root, deps.Options{Log: logf})
 	if err != nil {
 		logf("dependencies: %v", err)

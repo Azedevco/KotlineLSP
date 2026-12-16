@@ -92,6 +92,7 @@ type Diagnostic struct {
 	Source   string `json:"source"`
 	Message  string `json:"message"`
 	Tags     []int  `json:"tags,omitempty"`
+	Data     any    `json:"data,omitempty"` // server-defined; echoed back by clients in code action requests
 }
 
 const (

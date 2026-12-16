@@ -45,6 +45,8 @@ func (s *Server) codeAction(p CodeActionParams) []CodeAction {
 				}
 				break
 			}
+		case "OPT_IN_USAGE_ERROR", "OPT_IN_USAGE":
+			out = append(out, s.optInActions(f, d)...)
 		case "UNUSED_VARIABLE":
 			start := f.Doc.Offset(d.Range.Start)
 			name := f.Doc.Text[start:f.Doc.Offset(d.Range.End)]
@@ -160,4 +162,197 @@ func importGroup(line string) int {
 		return 2
 	}
 	return 1
+}
+
+// optInMarker extracts the fully-qualified marker from an opt-in diagnostic.
+func optInMarker(d Diagnostic) string {
+	if m, ok := d.Data.(map[string]any); ok {
+		if v, ok := m["optInMarker"].(string); ok {
+			return v
+		}
+	}
+	if m, ok := d.Data.(map[string]string); ok {
+		return m["optInMarker"]
+	}
+	// the default message names the marker: "... must be marked with '@a.b.Marker' or ..."
+	if i := strings.Index(d.Message, "marked with '@"); i >= 0 {
+		rest := d.Message[i+len("marked with '@"):]
+		if j := strings.IndexByte(rest, '\''); j > 0 {
+			return rest[:j]
+		}
+	}
+	return ""
+}
+
+// optInActions offers to opt in to the marker of an OPT_IN_USAGE diagnostic: with an @OptIn on the
+// enclosing function (class, property) and with a file-level @file:OptIn.
+func (s *Server) optInActions(f *analysis.File, d Diagnostic) []CodeAction {
+	fq := optInMarker(d)
+	if fq == "" || !strings.Contains(fq, ".") {
+		return nil
+	}
+	simple := fq[strings.LastIndexByte(fq, '.')+1:]
+	use := simple
+	needImport := f.AST.Package == "" || fq != f.AST.Package+"."+simple
+	for _, im := range f.AST.Imports {
+		switch {
+		case im.Path == fq && im.Alias == "":
+			needImport = false
+		case im.Path == fq:
+			needImport, use = false, im.Alias
+		case im.Star && im.Path+"."+simple == fq:
+			needImport = false
+		}
+	}
+	var importEdits []TextEdit
+	if needImport {
+		importEdits = []TextEdit{importEdit(f, fq)}
+	}
+	arg := use + "::class"
+	single := func(edits ...TextEdit) *WorkspaceEdit {
+		return &WorkspaceEdit{Changes: map[string][]TextEdit{f.URI: edits}}
+	}
+	var out []CodeAction
+	off := f.Doc.Offset(d.Range.Start)
+	var target *kotlin.Decl
+	for _, e := range analysis.Enclosing(f, off) {
+		if e.Kind == kotlin.KindFunction || e.Kind == kotlin.KindProperty || e.Kind == kotlin.KindConstructor || analysis.IsClassLike(e) {
+			target = e
+		}
+	}
+	// the innermost function wins; failing that, the innermost property or class
+	var fn *kotlin.Decl
+	for _, e := range analysis.Enclosing(f, off) {
+		if e.Kind == kotlin.KindFunction || e.Kind == kotlin.KindConstructor {
+			fn = e
+		}
+	}
+	if fn != nil {
+		target = fn
+	}
+	if target != nil && target.Name != "" && target.Name != "<script>" {
+		if e, ok := optInDeclEdit(f, target, arg); ok {
+			out = append(out, CodeAction{Title: "Opt in for '" + simple + "' on '" + target.Name + "'", Kind: "quickfix", IsPreferred: true,
+				Diagnostics: []Diagnostic{d}, Edit: single(mergeEdits(f, append(importEdits, e))...)})
+		}
+	}
+	if e, ok := optInFileEdit(f, arg); ok {
+		out = append(out, CodeAction{Title: "Opt in for '" + simple + "' in the file", Kind: "quickfix",
+			Diagnostics: []Diagnostic{d}, Edit: single(mergeEdits(f, append(importEdits, e))...)})
+	}
+	return out
+}
+
+// mergeEdits joins insertions at the same position (their order is the order given, reversed for
+// text that must come first) so that the edit list has no ambiguous ties.
+func mergeEdits(f *analysis.File, edits []TextEdit) []TextEdit {
+	var out []TextEdit
+	for _, e := range edits {
+		merged := false
+		for i := range out {
+			if out[i].Range == e.Range && e.Range.Start == e.Range.End {
+				// the declaration/annotation text goes before an import inserted at the same place
+				out[i].NewText = e.NewText + out[i].NewText
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// matchParen returns the offset of the ')' closing the '(' at src[open], or -1.
+func matchParen(src string, open int) int {
+	depth := 0
+	for i := open; i < len(src); i++ {
+		switch src[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// optInDeclEdit adds `@OptIn(arg)` to d: into an existing @OptIn when there is one, otherwise as a
+// new annotation line above d (or inline when d does not start its line).
+func optInDeclEdit(f *analysis.File, d *kotlin.Decl, arg string) (TextEdit, bool) {
+	src := f.Doc.Text
+	for _, a := range d.Annotations {
+		if !strings.HasPrefix(a, "@OptIn(") && !strings.HasPrefix(a, "@kotlin.OptIn(") {
+			continue
+		}
+		at := strings.Index(src[d.Start:], a)
+		if at < 0 {
+			continue
+		}
+		at += d.Start
+		open := at + strings.IndexByte(a, '(')
+		if cl := matchParen(src, open); cl > 0 && cl < at+len(a) {
+			inner := strings.TrimSpace(src[open+1 : cl])
+			ins := ", " + arg
+			pos := cl
+			if strings.HasSuffix(inner, ",") {
+				ins = " " + arg
+			}
+			// keep a multi-line argument list tidy: insert right after the last argument
+			for pos > open+1 && (src[pos-1] == ' ' || src[pos-1] == '\n' || src[pos-1] == '\t' || src[pos-1] == '\r') {
+				pos--
+			}
+			return TextEdit{Range: f.Doc.Range(pos, pos), NewText: ins}, true
+		}
+	}
+	ls := f.Doc.LineStart(f.Doc.Position(d.Start).Line)
+	prefix := src[ls:d.Start]
+	if strings.TrimSpace(prefix) == "" {
+		pos := f.Doc.Position(ls)
+		return TextEdit{Range: Range{Start: pos, End: pos}, NewText: prefix + "@OptIn(" + arg + ")\n"}, true
+	}
+	pos := f.Doc.Position(d.Start)
+	return TextEdit{Range: Range{Start: pos, End: pos}, NewText: "@OptIn(" + arg + ") "}, true
+}
+
+// optInFileEdit adds `@file:OptIn(arg)` to the file header (or extends an existing one).
+func optInFileEdit(f *analysis.File, arg string) (TextEdit, bool) {
+	src := f.Doc.Text
+	headerEnd := 0 // no package directive: file annotations go first
+	if f.AST.PackageEnd > 0 {
+		headerEnd = strings.LastIndex(src[:f.AST.PackageStart], "package")
+		if headerEnd < 0 {
+			return TextEdit{}, false
+		}
+	}
+	header := src[:headerEnd]
+	for _, a := range f.AST.Annotations {
+		if !strings.HasPrefix(a, "@file:OptIn(") {
+			continue
+		}
+		at := strings.Index(header, a)
+		if at < 0 {
+			continue
+		}
+		open := at + strings.IndexByte(a, '(')
+		if cl := matchParen(src, open); cl > 0 {
+			inner := strings.TrimSpace(src[open+1 : cl])
+			ins := ", " + arg
+			if strings.HasSuffix(inner, ",") {
+				ins = " " + arg
+			}
+			pos := cl
+			for pos > open+1 && (src[pos-1] == ' ' || src[pos-1] == '\n' || src[pos-1] == '\t' || src[pos-1] == '\r') {
+				pos--
+			}
+			return TextEdit{Range: f.Doc.Range(pos, pos), NewText: ins}, true
+		}
+	}
+	pos := headerEnd
+	p := f.Doc.Position(pos)
+	return TextEdit{Range: Range{Start: p, End: p}, NewText: "@file:OptIn(" + arg + ")\n"}, true
 }

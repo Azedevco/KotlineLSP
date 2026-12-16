@@ -123,15 +123,20 @@ type Function struct {
 	Context    []*Type
 	Params     []Param
 	Return     *Type
+	// JvmName and JvmDesc identify the compiled method (JvmDesc is empty when not recorded).
+	JvmName, JvmDesc string
 }
 
 // Property is a property.
 type Property struct {
-	Name       string
-	Flags      Flags
-	TypeParams []TypeParam
-	Receiver   *Type
-	Return     *Type
+	Name  string
+	Flags Flags
+	// AnnotationsMethod is the name of the synthetic `...$annotations` method holding the
+	// property's annotations ("" when not recorded).
+	AnnotationsMethod string
+	TypeParams        []TypeParam
+	Receiver          *Type
+	Return            *Type
 }
 
 // TypeAlias is a type alias.
@@ -598,7 +603,12 @@ func (d *decoder) function(b []byte) Function {
 			for _, id := range ints(f) {
 				fn.Context = append(fn.Context, dd.tableType(id))
 			}
+		case 100:
+			fn.JvmName, fn.JvmDesc = dd.jvmSig(f.b)
 		}
+	}
+	if fn.JvmName == "" {
+		fn.JvmName = fn.Name
 	}
 	return fn
 }
@@ -612,9 +622,28 @@ func (d *decoder) constructor(b []byte) Function {
 			fn.Flags = Flags(f.v)
 		case 2:
 			fn.Params = append(fn.Params, d.param(f.b))
+		case 100:
+			fn.JvmName, fn.JvmDesc = d.jvmSig(f.b)
 		}
 	}
+	if fn.JvmName == "" {
+		fn.JvmName = "<init>"
+	}
 	return fn
+}
+
+// jvmSig decodes a JvmProtoBuf.JvmMethodSignature: (name, desc), each a string table index.
+func (d *decoder) jvmSig(b []byte) (name, desc string) {
+	fs, _ := fields(b)
+	for _, f := range fs {
+		switch f.num {
+		case 1:
+			name = d.n.str(int(f.v))
+		case 2:
+			desc = d.n.str(int(f.v))
+		}
+	}
+	return
 }
 
 func (d *decoder) property(b []byte) Property {
@@ -641,6 +670,14 @@ func (d *decoder) property(b []byte) Property {
 			p.Receiver = d.typ(f.b, 0)
 		case 10:
 			p.Receiver = d.tableType(int(f.v))
+		case 100:
+			// JvmPropertySignature: field=1, getter=2, setter=3, synthetic_method=4
+			ps, _ := fields(f.b)
+			for _, x := range ps {
+				if x.num == 4 {
+					p.AnnotationsMethod, _ = d.jvmSig(x.b)
+				}
+			}
 		}
 	}
 	return p

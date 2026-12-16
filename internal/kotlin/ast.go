@@ -184,6 +184,7 @@ type Error struct {
 type File struct {
 	Src          string
 	Package      string
+	Annotations  []string // file annotations: "@file:OptIn(X::class)"
 	PackageStart int
 	PackageEnd   int
 	Imports      []Import

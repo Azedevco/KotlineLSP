@@ -13,7 +13,7 @@ import (
 )
 
 // stubVersion invalidates cached stubs when the generator changes.
-const stubVersion = "5"
+const stubVersion = "6"
 
 // Stub is one generated stub file on disk.
 type Stub struct {
