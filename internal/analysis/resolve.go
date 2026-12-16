@@ -146,6 +146,7 @@ type Resolver struct {
 	compl   map[*kotlin.Decl]bool      // memo of complete
 	bodies  map[*kotlin.Decl]*bodyMemo // memo of certainBodyRef
 	synth   map[synKey]*kotlin.Decl    // memo of syntheticMembers
+	tmOrig  map[string]tmClass         // memo of classOrigin
 }
 
 // NewResolver creates a resolver bound to the current index.
