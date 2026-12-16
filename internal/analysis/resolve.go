@@ -140,10 +140,13 @@ type Resolver struct {
 	W       *Workspace
 	idx     *index
 	depth   int
-	lam     map[*File]*fileLam     // per-file lambda model (see lambda.go)
-	noSuper map[string]bool        // memo of failed supertype views (see types.go)
-	scoped  map[scopedKey][]Target // memo of scopedClasses
-	compl   map[*kotlin.Decl]bool  // memo of complete
+	lam     map[*File]*fileLam         // per-file lambda model (see lambda.go)
+	noSuper map[string]bool            // memo of failed supertype views (see types.go)
+	scoped  map[scopedKey][]Target     // memo of scopedClasses
+	compl   map[*kotlin.Decl]bool      // memo of complete
+	bodies  map[*kotlin.Decl]*bodyMemo // memo of certainBodyRef
+	synth   map[synKey]*kotlin.Decl    // memo of syntheticMembers
+	tmOrig  map[string]tmClass         // memo of classOrigin
 }
 
 // NewResolver creates a resolver bound to the current index.
@@ -189,6 +192,26 @@ func (r *Resolver) LookupType(from *File, name string) []Target {
 func (r *Resolver) followAliases(ts []Target) []Target {
 	var out []Target
 	for _, t := range ts {
+		if t.Decl.Kind == kotlin.KindTypeAlias && BaseType(t.Decl.Type) == t.Decl.Name {
+			// `typealias ArrayList<E> = ArrayList<E>`: the same-named platform class (java.util.ArrayList)
+			var real, stub []Target
+			for _, c := range r.idx.typesOf(t.Decl.Name) {
+				switch {
+				case !IsClassLike(c.Decl):
+				case c.File == r.W.builtins:
+					stub = append(stub, c)
+				case r.W.PackageOf(c.File) == "java.util" || r.W.PackageOf(c.File) == "java.lang":
+					real = append(real, c)
+				}
+			}
+			if len(real) == 0 {
+				real = stub
+			}
+			if len(real) > 0 {
+				out = append(out, real...)
+				continue
+			}
+		}
 		if t.Decl.Kind == kotlin.KindTypeAlias && r.depth < maxDepth {
 			r.depth++
 			if real := r.LookupType(t.File, BaseType(t.Decl.Type)); len(real) > 0 {
@@ -308,6 +331,7 @@ func synthetic(name string, enum *kotlin.Decl) *kotlin.Decl {
 	case "valueOf":
 		d.Kind = kotlin.KindFunction
 		d.Type = enum.Name
+		d.Params = []*kotlin.Decl{{Name: "value", Kind: kotlin.KindParameter, Type: "String", Parent: d, BodyStart: -1, BodyEnd: -1}}
 		d.Doc = "Returns the enum constant with the specified name."
 	case "values":
 		d.Kind = kotlin.KindFunction
@@ -630,17 +654,7 @@ func (r *Resolver) resolveIdentAt(f *File, j int) []Target {
 		return []Target{{d, f}}
 	}
 	if IsQualified(code, j) {
-		recv := r.ExprTypeEndingAt(f, j-2)
-		out := r.MemberLookup(f, recv, name)
-		if (len(out) == 0 || onlyGeneric(out)) && code[j-2].Kind == kotlin.Ident {
-			// smart casts: look back for `is T` / `as T` checks in the enclosing body
-			for _, typ := range r.smartCastTypes(f, j-2) {
-				if m := r.MemberLookup(f, TypeRef{Name: typ}, name); len(m) > 0 && !onlyGeneric(m) {
-					return m
-				}
-			}
-		}
-		return out
+		return r.qualifiedTargets(f, j, r.ExprTypeEndingAt(f, j-2))
 	}
 	// named argument: foo(name = value)
 	if j+1 < len(code) && code[j+1].Kind == kotlin.Op && code[j+1].Text == "=" && j > 0 &&
@@ -660,6 +674,27 @@ func (r *Resolver) resolveIdentAt(f *File, j int) []Target {
 		}
 	}
 	return r.Lookup(f, t.Start, name)
+}
+
+// qualifiedTargets resolves the name at code index j, qualified by an expression of type recv.
+func (r *Resolver) qualifiedTargets(f *File, j int, recv TypeRef) []Target {
+	code := f.Code()
+	name := strings.Trim(code[j].Text, "`")
+	out := r.MemberLookup(f, recv, name)
+	if len(out) == 0 || onlyGeneric(out) {
+		if m := r.scopeMemberExts(f, j, recv, name); len(m) > 0 {
+			return m
+		}
+	}
+	if (len(out) == 0 || onlyGeneric(out)) && code[j-2].Kind == kotlin.Ident {
+		// smart casts: look back for `is T` / `as T` checks in the enclosing body
+		for _, typ := range r.smartCastTypes(f, j-2) {
+			if m := r.MemberLookup(f, TypeRef{Name: typ}, name); len(m) > 0 && !onlyGeneric(m) {
+				return m
+			}
+		}
+	}
+	return out
 }
 
 func enclosingParen(code []kotlin.Token, j int) int {

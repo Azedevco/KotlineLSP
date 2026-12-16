@@ -88,6 +88,8 @@ type Decl struct {
 	Locals   []*Decl // local declarations, lambda params (flattened)
 
 	BodyStart, BodyEnd int // -1 if none
+	// GetterStart/GetterEnd span the expression of a `get() = expr` accessor (0 if none)
+	GetterStart, GetterEnd int
 
 	// For locals: visibility span.
 	ScopeStart, ScopeEnd int

@@ -638,6 +638,7 @@ func (r *Resolver) callChecks(f *File, limited bool) []CallProblem {
 	}
 	if !limited {
 		out = append(out, r.initializerChecks(f)...)
+		out = append(out, r.typeMismatchChecks(f)...)
 	}
 	return out
 }
@@ -748,7 +749,7 @@ func (r *Resolver) checkCall(f *File, code []kotlin.Token, j int, name string, w
 		}
 	}
 	if anyOK {
-		return r.literalArgChecks(f, cands, results, args)
+		return append(r.literalArgChecks(f, cands, results, args), r.typedArgChecks(f, cands, results, args)...)
 	}
 	for _, res := range results {
 		if res.kind == pkOther {

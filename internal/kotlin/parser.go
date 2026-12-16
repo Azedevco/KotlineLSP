@@ -1222,7 +1222,11 @@ func (p *parser) parseAccessors(d *Decl) {
 			if p.cur().Kind == LBrace {
 				p.withCtx(d, func() { p.parseBlock(false) })
 			} else if p.accept("=") {
+				gs := p.cur().Start
 				p.withCtx(d, func() { p.skipExpr(stopProp) })
+				if !isSet {
+					d.GetterStart, d.GetterEnd = gs, p.prevEnd()
+				}
 			}
 		case p.at("field") && (p.peek(1).Is("=") || p.peek(1).Is(":")):
 			// explicit backing field: `field = MutableStateFlow(0)`
