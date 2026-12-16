@@ -75,6 +75,29 @@ func (s *Server) codeAction(p CodeActionParams) []CodeAction {
 			}
 		}
 	}
+	// import an extension called on a receiver: `Modifier.padding(...)` without its import
+	j := f.CodeIndex(off)
+	if j < 0 && off > 0 {
+		j = f.CodeIndex(off - 1)
+	}
+	if j >= 0 {
+		seen := map[string]bool{}
+		for _, a := range out {
+			seen[strings.TrimSuffix(strings.TrimPrefix(a.Title, "Import '"), "'")] = true
+		}
+		first := true
+		for _, t := range r.ImportableExtensions(f, j) {
+			qn := r.QualifiedName(t)
+			if seen[qn] {
+				continue
+			}
+			seen[qn] = true
+			if e := s.autoImport(f, t); e != nil {
+				out = append(out, CodeAction{Title: "Import '" + qn + "'", Kind: "quickfix", IsPreferred: first, Edit: single(e...)})
+				first = false
+			}
+		}
+	}
 	if edits := s.organizeImports(f); edits != nil {
 		out = append(out, CodeAction{Title: "Organize imports", Kind: "source.organizeImports", Edit: single(edits...)})
 	}

@@ -194,6 +194,9 @@ func (r *Resolver) extensionMayApply(f *File, typeName string, static bool, name
 	}
 	closure := r.typeClosure(f, typeName)
 	for _, t := range exts {
+		if !r.extensionVisible(f, t) {
+			continue // declared elsewhere and not imported: Kotlin does not see it
+		}
 		recv := BaseType(t.Decl.Receiver)
 		if recv == "" || closure[recv] || isTypeParam(t.Decl, recv) || recv == "Any" {
 			return true
@@ -209,6 +212,24 @@ func (r *Resolver) extensionMayApply(f *File, typeName string, static bool, name
 			if r.isSubtype(c, recv, 0) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// extensionVisible reports whether a top-level extension may be called unqualified from f:
+// same package, a default import, or imported by name or star. Unknown packages count as visible.
+func (r *Resolver) extensionVisible(f *File, t Target) bool {
+	if t.Decl.Parent != nil || t.File == nil {
+		return true
+	}
+	pkg := r.W.PackageOf(t.File)
+	if pkg == "" || pkg == r.W.PackageOf(f) || isDefaultImport(pkg) || r.isImported(f, t) {
+		return true
+	}
+	for _, im := range f.AST.Imports {
+		if im.Alias != "" && strings.HasSuffix(im.Path, "."+t.Decl.Name) {
+			return true // aliased import of this name: let other checks judge
 		}
 	}
 	return false
@@ -1172,6 +1193,35 @@ func (r *Resolver) realClasses(ts []Target) []Target {
 			}
 		}
 		out = append(out, cc...)
+	}
+	return out
+}
+
+// ImportableExtensions returns top-level extensions named like the identifier at code token j
+// that are not visible from f but would apply to its receiver once imported (all of them when
+// the receiver type is not known).
+func (r *Resolver) ImportableExtensions(f *File, j int) []Target {
+	code := f.Code()
+	if j < 0 || j >= len(code) || !IsQualified(code, j) {
+		return nil
+	}
+	name := strings.Trim(code[j].Text, "`")
+	var closure map[string]bool
+	if j >= 2 {
+		if ref, ok := r.certain(f, j-2, 0); ok && ref.Name != "" {
+			closure = r.typeClosure(f, ref.Name)
+		}
+	}
+	var out []Target
+	for _, t := range r.idx.extsOf(name) {
+		if r.extensionVisible(f, t) {
+			continue
+		}
+		recv := BaseType(t.Decl.Receiver)
+		if closure != nil && !(closure[recv] || recv == "Any" || isTypeParam(t.Decl, recv)) {
+			continue
+		}
+		out = append(out, t)
 	}
 	return out
 }
