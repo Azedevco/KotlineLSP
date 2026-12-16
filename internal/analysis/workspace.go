@@ -48,6 +48,8 @@ type Workspace struct {
 	libFiles map[string]*File // uri -> library stub file
 
 	gs genState // generated-code model (generated.go)
+
+	optIn optInConfig // project-wide opt-ins from the build (optin.go)
 }
 
 type index struct {

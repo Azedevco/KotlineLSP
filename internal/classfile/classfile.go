@@ -5,6 +5,7 @@ package classfile
 import (
 	"encoding/binary"
 	"errors"
+	"strings"
 	"unicode/utf16"
 )
 
@@ -31,6 +32,24 @@ type Member struct {
 	Desc       string
 	Signature  string
 	Deprecated bool
+	// Annotations holds the runtime-visible and runtime-invisible (binary retention, which is where
+	// Kotlin puts opt-in markers) annotations.
+	Annotations []Annotation
+}
+
+// Annotation is a JVM annotation. Type is an internal name (a/b/C$D); Args holds the flattened
+// element values by name: enum constant names, strings, and class descriptors.
+type Annotation struct {
+	Type string
+	Args map[string][]string
+}
+
+// Arg returns the first value of an element, or "".
+func (a Annotation) Arg(name string) string {
+	if v := a.Args[name]; len(v) > 0 {
+		return v[0]
+	}
+	return ""
 }
 
 // Inner describes an InnerClasses entry.
@@ -62,6 +81,8 @@ type Class struct {
 	Signature  string
 	Deprecated bool
 	Kotlin     *Metadata
+	// Annotations: see Member.Annotations.
+	Annotations []Annotation
 }
 
 type reader struct {
@@ -201,6 +222,8 @@ func Parse(data []byte) (*Class, error) {
 					}
 				case "Deprecated":
 					m.Deprecated = true
+				case "RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations":
+					m.Annotations = append(m.Annotations, readAnnotations(&reader{b: body}, cp, str, nil)...)
 				}
 			}
 			out = append(out, m)
@@ -229,21 +252,65 @@ func Parse(data []byte) (*Class, error) {
 				c.Inners = append(c.Inners, in)
 			}
 		case "RuntimeVisibleAnnotations":
-			br := &reader{b: body}
-			for k, nk := 0, br.u2(); k < nk && br.err == nil; k++ {
-				typ := str(br.u2())
-				if typ == "Lkotlin/Metadata;" {
-					c.Kotlin = readMetadata(br, cp, str)
-				} else {
-					skipAnnotationBody(br)
-				}
-			}
+			c.Annotations = append(c.Annotations, readAnnotations(&reader{b: body}, cp, str, func(br *reader) { c.Kotlin = readMetadata(br, cp, str) })...)
+		case "RuntimeInvisibleAnnotations":
+			c.Annotations = append(c.Annotations, readAnnotations(&reader{b: body}, cp, str, nil)...)
 		}
 	}
 	if r.err != nil {
 		return nil, r.err
 	}
 	return c, nil
+}
+
+// readAnnotations reads an annotations attribute. metadata, if set, consumes the body of a
+// @kotlin.Metadata annotation (which is not returned).
+func readAnnotations(br *reader, cp []cpEntry, str func(int) string, metadata func(*reader)) []Annotation {
+	var out []Annotation
+	for k, nk := 0, br.u2(); k < nk && br.err == nil; k++ {
+		typ := str(br.u2())
+		if typ == "Lkotlin/Metadata;" && metadata != nil {
+			metadata(br)
+			continue
+		}
+		a := Annotation{Type: strings.TrimSuffix(strings.TrimPrefix(typ, "L"), ";")}
+		for e, ne := 0, br.u2(); e < ne && br.err == nil; e++ {
+			name := str(br.u2())
+			vals := readElementValue(br, str, nil)
+			if len(vals) > 0 {
+				if a.Args == nil {
+					a.Args = map[string][]string{}
+				}
+				a.Args[name] = vals
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// readElementValue flattens an element value into strings (enum constant names, string values,
+// class descriptors); numeric and nested annotation values yield nothing.
+func readElementValue(r *reader, str func(int) string, out []string) []string {
+	switch tag := r.u1(); tag {
+	case 'B', 'C', 'D', 'F', 'I', 'J', 'S', 'Z':
+		r.u2()
+	case 's', 'c':
+		out = append(out, str(r.u2()))
+	case 'e':
+		r.u2()
+		out = append(out, str(r.u2()))
+	case '@':
+		r.u2()
+		skipAnnotationBody(r)
+	case '[':
+		for k, n := 0, r.u2(); k < n && r.err == nil; k++ {
+			out = readElementValue(r, str, out)
+		}
+	default:
+		r.err = errShort
+	}
+	return out
 }
 
 func skipAnnotationBody(r *reader) {

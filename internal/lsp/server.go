@@ -41,6 +41,7 @@ type Server struct {
 	progress    bool        // client supports window/workDoneProgress
 	libRoot     string      // Gradle root whose libraries are loaded / loading
 	libsReady   bool        // library stubs are indexed
+	optInKnown  bool        // project-wide opt-ins of the build are known (opt-in checks need them)
 	reqID       int
 	docs        atomic.Pointer[kdoc.Store] // library documentation from -sources.jar
 }
