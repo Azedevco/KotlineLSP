@@ -448,6 +448,30 @@ resolve.
 
 ## Performance
 
+### Language server latency and memory
+
+We tested KotlineLSP (`cde2659`) and [JetBrains Kotlin LSP](https://github.com/Kotlin/kotlin-lsp)
+(`271.3588.0`) on the same Linux machine using a single Kotlin file outside a Gradle project.
+Both servers received the same LSP requests over stdio to complete `gre` to the local variable
+`greeting`.
+
+| Metric | KotlineLSP | JetBrains Kotlin LSP |
+|---|---:|---:|
+| Process launch to LSP initialization response | 132 ms | 9.46 s |
+| Process launch to first completion containing `greeting` | 145 ms | 15.2 s |
+| Median latency for 20 subsequent completion requests | 4.3 ms | 151 ms |
+| Resident memory (RSS) after 10 seconds idle | 15.6 MiB | 687.8 MiB |
+
+In this test, repeated completion requests took about **35× less time** and idle RSS was
+**97.7% lower** with KotlineLSP.
+
+Latency figures are medians across four KotlineLSP runs and results from one JetBrains run.
+We measured RSS separately for each server and its child processes after 21 successful
+completions followed by 10 seconds of inactivity. These results describe a small standalone
+file. Performance on larger Gradle or Android projects may differ.
+
+### Command-line checks
+
 `kotlin-lsp check .` (warm cache, libraries already downloaded, 4 cores), wall-clock time:
 
 | Project | Kotlin files | Time |
