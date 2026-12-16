@@ -96,12 +96,14 @@ func (s *Server) describe(r *analysis.Resolver, t analysis.Target) string {
 	}
 	if s.ws.IsBuiltin(t.File) {
 		where += " · Kotlin standard library"
+	} else if s.ws.IsLibrary(t.File) {
+		where += " · library"
 	}
 	if where != "" {
 		b.WriteString("\n*" + strings.TrimPrefix(where, " · ") + "*\n")
 	}
-	if d.Doc != "" {
-		b.WriteString("\n" + kdocToMarkdown(d.Doc) + "\n")
+	if doc := s.docOf(t); doc != "" {
+		b.WriteString("\n" + kdocToMarkdown(doc) + "\n")
 	}
 	return b.String()
 }
@@ -143,44 +145,6 @@ func signatureOf(r *analysis.Resolver, t analysis.Target) string {
 		sig = "enum entry " + d.Parent.Name + "." + sig
 	}
 	return sig
-}
-
-// kdocToMarkdown converts KDoc block tags into markdown.
-func kdocToMarkdown(doc string) string {
-	var out []string
-	params := false
-	for _, line := range strings.Split(doc, "\n") {
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "@") {
-			tag, rest, _ := strings.Cut(trim[1:], " ")
-			rest = strings.TrimSpace(rest)
-			switch tag {
-			case "param", "property":
-				name, desc, _ := strings.Cut(rest, " ")
-				if !params {
-					out = append(out, "", "**Parameters:**")
-					params = true
-				}
-				out = append(out, "- `"+name+"` — "+desc)
-			case "return":
-				out = append(out, "", "**Returns:** "+rest)
-			case "throws", "exception":
-				name, desc, _ := strings.Cut(rest, " ")
-				out = append(out, "", "**Throws:** `"+name+"` "+desc)
-			case "see":
-				out = append(out, "", "**See also:** "+rest)
-			case "sample":
-				out = append(out, "", "**Sample:** `"+rest+"`")
-			case "since":
-				out = append(out, "", "**Since:** "+rest)
-			default:
-				out = append(out, "", "**@"+tag+"** "+rest)
-			}
-			continue
-		}
-		out = append(out, line)
-	}
-	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
 // ---- navigation ----
@@ -400,7 +364,7 @@ func (s *Server) findReferencesIn(f *analysis.File, target analysis.Target) []ko
 
 func (s *Server) prepareRename(p TextDocumentPositionParams) any {
 	f, _, tok, ts := s.resolveAt(p)
-	if f == nil || len(ts) == 0 || s.ws.IsBuiltin(ts[0].File) || ts[0].Decl.Implicit {
+	if f == nil || len(ts) == 0 || s.ws.IsBuiltin(ts[0].File) || s.ws.IsLibrary(ts[0].File) || ts[0].Decl.Implicit {
 		return nil
 	}
 	if ts[0].Decl.Kind == kotlin.KindConstructor {
@@ -423,7 +387,7 @@ func validIdent(s string) bool {
 
 func (s *Server) rename(p RenameParams) (any, *jsonrpc.Error) {
 	_, _, _, ts := s.resolveAt(p.TextDocumentPositionParams)
-	if len(ts) == 0 || s.ws.IsBuiltin(ts[0].File) {
+	if len(ts) == 0 || s.ws.IsBuiltin(ts[0].File) || s.ws.IsLibrary(ts[0].File) {
 		return nil, &jsonrpc.Error{Code: jsonrpc.InvalidRequest, Message: "Cannot rename this symbol"}
 	}
 	name := strings.Trim(p.NewName, "`")

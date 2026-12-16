@@ -35,6 +35,9 @@ func (s *Server) diagnostics(f *analysis.File) []Diagnostic {
 	out = append(out, s.importDiagnostics(f)...)
 	out = append(out, s.redeclarations(f)...)
 	out = append(out, s.localDiagnostics(f)...)
+	out = append(out, s.unresolvedDiagnostics(f)...)
+	out = append(out, s.callDiagnostics(f)...)
+	out = append(out, s.unsafeCallDiagnostics(f)...)
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i].Range.Start, out[j].Range.Start
 		if a.Line != b.Line {
@@ -269,10 +272,77 @@ func (s *Server) localDiagnostics(f *analysis.File) []Diagnostic {
 	return out
 }
 
+// unresolvedDiagnostics reports references that resolve to nothing. It needs the project's
+// libraries (the Kotlin stdlib at least) to be indexed, and is conservative:
+// anything the analysis cannot fully see is assumed to be fine.
+func (s *Server) unresolvedDiagnostics(f *analysis.File) []Diagnostic {
+	if !s.libsReady || strings.HasSuffix(f.URI, ".kts") || s.ws.IsLibrary(f) || s.ws.IsBuiltin(f) {
+		return nil
+	}
+	var out []Diagnostic
+	r := s.ws.NewResolver()
+	if !r.ImportsResolved(f) {
+		return nil
+	}
+	code := f.Code()
+	inHeader := func(off int) bool {
+		if off >= f.AST.PackageStart && off < f.AST.PackageEnd {
+			return true
+		}
+		for _, im := range f.AST.Imports {
+			if off >= im.Start && off < im.End {
+				return true
+			}
+		}
+		return false
+	}
+	for j, t := range code {
+		if t.Kind != kotlin.Ident && t.Kind != kotlin.TemplateShort {
+			continue
+		}
+		if inHeader(t.Start) {
+			continue
+		}
+		bad := false
+		if t.Kind == kotlin.Ident && analysis.IsQualified(code, j) {
+			bad = r.UnresolvedMember(f, j)
+		} else {
+			bad = r.UnresolvedName(f, j)
+		}
+		if bad {
+			name := strings.Trim(strings.TrimLeft(t.Text, "$"), "`")
+			start := t.Start
+			if t.Kind == kotlin.TemplateShort {
+				start = t.End - len(strings.TrimLeft(t.Text, "$"))
+			}
+			out = append(out, Diagnostic{Range: f.Doc.Range(start, t.End), Severity: SevError, Source: "kotlin",
+				Code: "UNRESOLVED_REFERENCE", Message: "Unresolved reference '" + name + "'."})
+		}
+	}
+	return out
+}
+
 func isAssignOp(s string) bool {
 	switch s {
 	case "=", "+=", "-=", "*=", "/=", "%=":
 		return true
 	}
 	return false
+}
+
+// callDiagnostics reports wrong argument counts, unknown named arguments and literal type mismatches.
+func (s *Server) callDiagnostics(f *analysis.File) []Diagnostic {
+	if strings.HasSuffix(f.URI, ".kts") || s.ws.IsLibrary(f) || s.ws.IsBuiltin(f) {
+		return nil
+	}
+	r := s.ws.NewResolver()
+	var out []Diagnostic
+	checks := r.CallChecksNoStdlib // dependencies not indexed: only judge capitalized callees
+	if s.libsReady {
+		checks = r.CallChecks
+	}
+	for _, p := range checks(f) {
+		out = append(out, Diagnostic{Range: f.Doc.Range(p.Start, p.End), Severity: SevError, Source: "kotlin", Code: p.Code, Message: p.Message})
+	}
+	return out
 }

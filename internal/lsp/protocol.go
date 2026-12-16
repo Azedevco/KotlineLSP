@@ -43,6 +43,9 @@ type InitializeParams struct {
 				ContentFormat []string `json:"contentFormat"`
 			} `json:"hover"`
 		} `json:"textDocument"`
+		Window struct {
+			WorkDoneProgress bool `json:"workDoneProgress"`
+		} `json:"window"`
 	} `json:"capabilities"`
 	InitializationOptions map[string]any `json:"initializationOptions"`
 }
