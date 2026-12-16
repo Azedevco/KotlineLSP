@@ -91,3 +91,20 @@ fun g(a: @Suppress("x") String) {}
 		}
 	}
 }
+
+func TestTypeParameterVariance(t *testing.T) {
+	f := Parse("interface A<out T, in U, V, reified W>\nclass B<in X : Any>\nfun <out Y> g() {}\n", false)
+	got := map[string]string{}
+	f.Walk(func(d *Decl) bool {
+		if d.Kind == KindTypeParameter {
+			got[d.Name] = d.Variance
+		}
+		return true
+	})
+	want := map[string]string{"T": "out", "U": "in", "V": "", "W": "", "X": "in", "Y": "out"}
+	for k, v := range want {
+		if g, ok := got[k]; !ok || g != v {
+			t.Errorf("variance of %s = %q (found %v), want %q", k, g, ok, v)
+		}
+	}
+}

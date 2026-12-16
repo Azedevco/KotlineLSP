@@ -81,8 +81,9 @@ type Decl struct {
 	Supertypes    []string
 	Initializer   string // trimmed initializer/default text (for light type inference)
 	IsVar         bool
-	Delegated     bool // property declared with `by`
-	Implicit      bool // synthesized (e.g. lambda `it`)
+	Variance      string // type parameters: "in", "out" or "" (declaration-site variance)
+	Delegated     bool   // property declared with `by`
+	Implicit      bool   // synthesized (e.g. lambda `it`)
 
 	Children []*Decl // members
 	Locals   []*Decl // local declarations, lambda params (flattened)
@@ -176,6 +177,7 @@ type Error struct {
 	Start, End int
 	Msg        string
 	Warning    bool
+	Code       string // stable diagnostic code; empty means plain SYNTAX
 }
 
 // File is a parsed Kotlin file.

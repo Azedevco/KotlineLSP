@@ -110,3 +110,47 @@ func TestVersionCatalogMissing(t *testing.T) {
 		t.Error("expected nil")
 	}
 }
+
+func TestConventionDeps(t *testing.T) {
+	c := catalogFrom(t, `
+[libraries]
+room-runtime = { group = "androidx.room", name = "room-runtime", version = "2.8.3" }
+room-compiler = { group = "androidx.room", name = "room-compiler", version = "2.8.3" }
+compose-bom = { group = "androidx.compose", name = "compose-bom", version = "2025.10.00" }
+ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
+ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
+`)
+	src := `
+dependencies {
+    val bom = libs.findLibrary("compose-bom").get()
+    "implementation"(platform(bom))
+    "implementation"(libs.findLibrary("ui.tooling.preview").get())
+    "debugImplementation"(libs.findLibrary("ui-tooling").get())
+    "ksp"(libs.findLibrary("room.compiler").get())
+    add("api", libs.findLibrary("room.runtime").get())
+    "testImplementation"("junit:junit:4.13.2")
+}`
+	got := map[string]bool{}
+	for _, d := range conventionDeps(src, c) {
+		k := d.coord.Key()
+		if d.platform {
+			k = "platform:" + k
+		}
+		got[k] = true
+	}
+	want := []string{
+		"platform:androidx.compose:compose-bom",
+		"androidx.compose.ui:ui-tooling-preview",
+		"androidx.compose.ui:ui-tooling",
+		"androidx.room:room-runtime",
+		"junit:junit",
+	}
+	for _, w := range want {
+		if !got[w] {
+			t.Errorf("missing %s in %v", w, got)
+		}
+	}
+	if got["androidx.room:room-compiler"] || len(got) != len(want) {
+		t.Errorf("unexpected deps: %v", got)
+	}
+}

@@ -11,8 +11,9 @@ type Type struct {
 	Qual     string // qualifier as written (`Map` in `Map.Entry`, `a.b` in `a.b.C`)
 	Args     []Type // type arguments (star projections are Type{Star: true})
 	Nullable bool
-	Param    bool // Name is a type parameter that has not been substituted
-	Star     bool // `*` projection
+	Param    bool   // Name is a type parameter that has not been substituted
+	Star     bool   // `*` projection
+	Var      string // use-site variance of a type argument as written: "in", "out" or ""
 	Func     *FuncType
 }
 
@@ -60,11 +61,23 @@ func (t Type) Fully() bool {
 // String renders the type the way kotlinc prints it.
 func (t Type) String() string {
 	var b strings.Builder
-	t.write(&b)
+	t.write(&b, false)
 	return b.String()
 }
 
-func (t Type) write(b *strings.Builder) {
+// StringVar is String that also renders use-site variance (`MutableList<out Number>`); String
+// leaves it out so that types written with and without a projection compare equal.
+func (t Type) StringVar() string {
+	var b strings.Builder
+	t.write(&b, true)
+	return b.String()
+}
+
+func (t Type) write(b *strings.Builder, showVar bool) {
+	if showVar && t.Var != "" {
+		b.WriteString(t.Var + " ")
+		t.Var = ""
+	}
 	if t.Star {
 		b.WriteByte('*')
 		return
@@ -77,7 +90,7 @@ func (t Type) write(b *strings.Builder) {
 			b.WriteString("suspend ")
 		}
 		if t.Func.Recv != nil {
-			t.Func.Recv.write(b)
+			t.Func.Recv.write(b, showVar)
 			b.WriteByte('.')
 		}
 		b.WriteByte('(')
@@ -85,10 +98,10 @@ func (t Type) write(b *strings.Builder) {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			p.write(b)
+			p.write(b, showVar)
 		}
 		b.WriteString(") -> ")
-		t.Func.Ret.write(b)
+		t.Func.Ret.write(b, showVar)
 		if t.Nullable {
 			b.WriteString(")?")
 		}
@@ -109,7 +122,7 @@ func (t Type) write(b *strings.Builder) {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			a.write(b)
+			a.write(b, showVar)
 		}
 		b.WriteByte('>')
 	}
@@ -349,13 +362,16 @@ func (p *typeParser) parseList(closer byte) ([]Type, bool) {
 	for {
 		// optional `name:` prefix of function type parameters, or variance modifiers
 		save := p.i
+		variance := ""
 		if w := p.peekWord(); w != "" {
 			p.i += len(w)
 			p.skipSpace()
 			if p.i < len(p.s) && p.s[p.i] == ':' && closer == ')' {
 				p.i++
 			} else if (w == "in" || w == "out") && p.i < len(p.s) && p.s[p.i] != ',' && p.s[p.i] != closer {
-				// variance: fine, the type follows
+				if closer == '>' {
+					variance = w
+				}
 			} else {
 				p.i = save
 			}
@@ -364,6 +380,7 @@ func (p *typeParser) parseList(closer byte) ([]Type, bool) {
 		if !ok {
 			return nil, false
 		}
+		t.Var = variance
 		out = append(out, t)
 		p.skipSpace()
 		if p.i >= len(p.s) {

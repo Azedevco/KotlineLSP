@@ -275,15 +275,22 @@ func (r *Resolver) scanOps(f *File, first, last int) (ops []opCand, ok bool) {
 	return ops, true
 }
 
-// certainBinary types first..last, whose top-level binary operators are ops.
-func (r *Resolver) certainBinary(f *File, first, last int, ops []opCand, depth int) (TypeRef, bool) {
-	code := f.Code()
+// pickOp chooses the operator at which the expression splits: the lowest precedence, the last of
+// equal left-associative ones and the first of the right-associative `?:`.
+func pickOp(ops []opCand) opCand {
 	best := ops[0]
 	for _, o := range ops[1:] {
 		if o.prec < best.prec || o.prec == best.prec && o.prec != precElvis {
 			best = o
 		}
 	}
+	return best
+}
+
+// certainBinary types first..last, whose top-level binary operators are ops.
+func (r *Resolver) certainBinary(f *File, first, last int, ops []opCand, depth int) (TypeRef, bool) {
+	code := f.Code()
+	best := pickOp(ops)
 	i := best.i
 	opText := code[i].Text
 	switch best.prec {
@@ -315,7 +322,7 @@ func (r *Resolver) certainBinary(f *File, first, last int, ops []opCand, depth i
 		if opText == "as?" {
 			ty.Nullable = true
 		}
-		return TypeRef{Name: ty.Name, Full: ty, Scoped: r.scopedClasses(f, ty.Name)}, true
+		return TypeRef{Name: ty.Name, Full: ty, Scoped: r.scopedClasses(f, ty.Name), Declared: ty.Fully()}, true
 	}
 	lhs, ok := r.certainRange(f, first, i-1, depth)
 	if !ok || lhs.Static != nil {
@@ -345,18 +352,18 @@ func (r *Resolver) certainBinary(f *File, first, last int, ops []opCand, depth i
 		return tref(j), true
 	case precRange:
 		if t, ok := rangeType(opText, l, rt); ok {
-			return tref(t), true
+			return r.stdRef(t, "kotlin.ranges"), true
 		}
 		return TypeRef{}, false
 	case precInfix:
 		switch code[i].Text {
 		case "to":
 			if l.Known() && rt.Known() && l.Name != "Nothing" && rt.Name != "Nothing" {
-				return tref(Type{Name: "Pair", Args: []Type{l, rt}}), true
+				return r.stdRef(Type{Name: "Pair", Args: []Type{l, rt}}, "kotlin"), true
 			}
 		case "until", "downTo":
 			if t, ok := rangeType(code[i].Text, l, rt); ok {
-				return tref(t), true
+				return r.stdRef(t, "kotlin.ranges"), true
 			}
 		}
 		return TypeRef{}, false
@@ -366,6 +373,22 @@ func (r *Resolver) certainBinary(f *File, first, last int, ops []opCand, depth i
 		}
 	}
 	return TypeRef{}, false
+}
+
+// stdRef is the reference to a value of the standard library class t (declared in package pkg),
+// whose simple name is also used by unrelated classes of other libraries (`IntRange` annotations).
+func (r *Resolver) stdRef(t Type, pkg string) TypeRef {
+	ref := tref(t)
+	var scoped []Target
+	for _, c := range r.idx.topLevelOf(pkg, t.Name) {
+		if IsClassLike(c.Decl) && c.File != r.W.builtins {
+			scoped = append(scoped, c)
+		}
+	}
+	if len(scoped) == 1 {
+		ref.Scoped = scoped
+	}
+	return ref
 }
 
 // withScope keeps the scoped declarations of ref when the type is unchanged apart from nullability.
@@ -622,14 +645,16 @@ func (r *Resolver) certainBranch(f *File, s, e, depth int) (TypeRef, bool) {
 	return r.certainRange(f, s, e, depth)
 }
 
-func (r *Resolver) certainIf(f *File, first, last, depth int) (TypeRef, bool) {
+// ifBranches returns the code ranges of the two branches of the `if (...) a else b` expression
+// first..last.
+func ifBranches(f *File, first, last int) ([][2]int, bool) {
 	code := f.Code()
 	if first+1 >= last || code[first+1].Kind != kotlin.LParen {
-		return TypeRef{}, false
+		return nil, false
 	}
 	cp := matchFwd(code, first+1)
 	if cp < 0 || cp >= last {
-		return TypeRef{}, false
+		return nil, false
 	}
 	pending, elseIdx, nest := 0, -1, 0
 loop:
@@ -656,33 +681,43 @@ loop:
 		}
 	}
 	if elseIdx < 0 || elseIdx == cp+1 || elseIdx == last {
-		return TypeRef{}, false
+		return nil, false
 	}
-	a, ok := r.certainBranch(f, cp+1, elseIdx-1, depth)
+	return [][2]int{{cp + 1, elseIdx - 1}, {elseIdx + 1, last}}, true
+}
+
+func (r *Resolver) certainIf(f *File, first, last, depth int) (TypeRef, bool) {
+	brs, ok := ifBranches(f, first, last)
 	if !ok {
 		return TypeRef{}, false
 	}
-	b, ok := r.certainBranch(f, elseIdx+1, last, depth)
+	a, ok := r.certainBranch(f, brs[0][0], brs[0][1], depth)
+	if !ok {
+		return TypeRef{}, false
+	}
+	b, ok := r.certainBranch(f, brs[1][0], brs[1][1], depth)
 	if !ok {
 		return TypeRef{}, false
 	}
 	return r.joinRefs([]TypeRef{a, b})
 }
 
-func (r *Resolver) certainWhen(f *File, first, last, depth int) (TypeRef, bool) {
+// whenBranches returns the code ranges of the result expressions of the `when` expression
+// first..last (everything after each `->`).
+func whenBranches(f *File, first, last int) ([][2]int, bool) {
 	code := f.Code()
 	i := first + 1
 	if i <= last && code[i].Kind == kotlin.LParen {
 		i = matchFwd(code, i)
 		if i < 0 {
-			return TypeRef{}, false
+			return nil, false
 		}
 		i++
 	}
 	if i >= last || code[i].Kind != kotlin.LBrace || matchFwd(code, i) != last {
-		return TypeRef{}, false
+		return nil, false
 	}
-	var refs []TypeRef
+	var out [][2]int
 	for _, e := range stmtRanges(f, i, last) {
 		arrow, nest := -1, 0
 		for k := e[0]; k <= e[1] && arrow < 0; k++ {
@@ -698,9 +733,21 @@ func (r *Resolver) certainWhen(f *File, first, last, depth int) (TypeRef, bool) 
 			}
 		}
 		if arrow < 0 || arrow >= e[1] {
-			return TypeRef{}, false
+			return nil, false
 		}
-		ref, ok := r.certainBranch(f, arrow+1, e[1], depth)
+		out = append(out, [2]int{arrow + 1, e[1]})
+	}
+	return out, true
+}
+
+func (r *Resolver) certainWhen(f *File, first, last, depth int) (TypeRef, bool) {
+	brs, ok := whenBranches(f, first, last)
+	if !ok {
+		return TypeRef{}, false
+	}
+	var refs []TypeRef
+	for _, e := range brs {
+		ref, ok := r.certainBranch(f, e[0], e[1], depth)
 		if !ok {
 			return TypeRef{}, false
 		}
@@ -712,48 +759,58 @@ func (r *Resolver) certainWhen(f *File, first, last, depth int) (TypeRef, bool) 
 	return r.joinRefs(refs)
 }
 
-func (r *Resolver) certainTry(f *File, first, last, depth int) (TypeRef, bool) {
+// tryBlocks returns the brace blocks (open and close code indices) of the `try` expression
+// first..last whose last statement can be its value: the try body and the catch bodies, but not
+// `finally`.
+func tryBlocks(f *File, first, last int) ([][2]int, bool) {
 	code := f.Code()
 	i := first + 1
-	var refs []TypeRef
+	var out [][2]int
 	for i <= last {
 		switch {
 		case code[i].Kind == kotlin.LBrace:
 			e := matchFwd(code, i)
 			if e < 0 || e > last {
-				return TypeRef{}, false
+				return nil, false
 			}
-			ref, ok := r.certainBlock(f, i, e, depth)
-			if !ok {
-				return TypeRef{}, false
-			}
-			refs = append(refs, ref)
+			out = append(out, [2]int{i, e})
 			i = e + 1
 		case code[i].Text == "catch":
 			if i+1 > last || code[i+1].Kind != kotlin.LParen {
-				return TypeRef{}, false
+				return nil, false
 			}
 			e := matchFwd(code, i+1)
 			if e < 0 || e+1 > last || code[e+1].Kind != kotlin.LBrace {
-				return TypeRef{}, false
+				return nil, false
 			}
 			i = e + 1
 		case code[i].Text == "finally":
 			if i+1 > last || code[i+1].Kind != kotlin.LBrace {
-				return TypeRef{}, false
+				return nil, false
 			}
 			e := matchFwd(code, i+1)
 			if e != last {
-				return TypeRef{}, false
+				return nil, false
 			}
 			i = last + 1
 		default:
-			return TypeRef{}, false
+			return nil, false
 		}
 	}
-	// the blocks that are catch bodies or the try body, but not `finally`, are values
+	return out, true
+}
+
+func (r *Resolver) certainTry(f *File, first, last, depth int) (TypeRef, bool) {
+	blocks, ok := tryBlocks(f, first, last)
+	if !ok {
+		return TypeRef{}, false
+	}
 	var vals []TypeRef
-	for _, ref := range refs {
+	for _, bl := range blocks {
+		ref, ok := r.certainBlock(f, bl[0], bl[1], depth)
+		if !ok {
+			return TypeRef{}, false
+		}
 		if ref.Full.Name == "Nothing" && !ref.Full.Nullable {
 			continue
 		}
@@ -1021,7 +1078,10 @@ func (r *Resolver) implicitRecvFor(f *File, tg Target, off int) Type {
 // scope at code index j (a lambda `Row { Modifier.weight(1f) }`).
 func (r *Resolver) scopeMemberExts(f *File, j int, recv TypeRef, name string) []Target {
 	cands := r.idx.memberExtsOf(name)
-	if len(cands) == 0 || recv.Name == "" || recv.Static != nil {
+	if len(cands) == 0 || recv.Name == "" {
+		return nil
+	}
+	if recv.Static != nil && !r.companionIs(*recv.Static, recv.Name) {
 		return nil
 	}
 	ths, _ := r.implicitThises(f, f.Code()[j].Start)
@@ -1051,6 +1111,23 @@ func (r *Resolver) scopeMemberExts(f *File, j int, recv TypeRef, name string) []
 		out = append(out, c)
 	}
 	return out
+}
+
+// companionIs reports whether the class cls has a companion object that is itself a value of type
+// name (`interface Modifier { companion object : Modifier }`), so that the class name used as a
+// value is a `name`.
+func (r *Resolver) companionIs(cls Target, name string) bool {
+	for _, ch := range cls.Decl.Children {
+		if ch.Kind != kotlin.KindObject || !ch.HasModifier("companion") {
+			continue
+		}
+		for _, s := range ch.Supertypes {
+			if BaseType(s) == name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ---- SAM conversion ----
