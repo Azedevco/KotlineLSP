@@ -147,6 +147,8 @@ What it reads and resolves:
   string notation (`"g:a:v"`, `"g:a:$version"`), map notation (`group = ..., name = ..., version = ...`),
   `kotlin("...")` shortcuts, `files(...)` / `fileTree(...)` local jars and aars; `project(...)`
   dependencies are skipped (module sources are indexed directly)
+- dependencies added by convention plugins (`build-logic`, `buildSrc`): `"implementation"(libs.findLibrary("x").get())`,
+  `add("api", ...)`, `platform(bom)`
 - version catalogs: `gradle/libs.versions.toml` (`libs.xxx` accessors and `libs.bundles.xxx`)
 - `gradle.properties` for `$property` / `${property}` versions
 - BOMs: `platform(...)` / `enforcedPlatform(...)`

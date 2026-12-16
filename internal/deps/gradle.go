@@ -314,9 +314,33 @@ func LoadProject(root string) *Project {
 			}
 		}
 	}
+	if cat != nil {
+		for _, dir := range conventionDirs {
+			filepath.WalkDir(filepath.Join(root, dir), func(path string, d os.DirEntry, err error) error {
+				if err != nil {
+					return nil
+				}
+				if d.IsDir() {
+					if n := d.Name(); n == "build" || strings.HasPrefix(n, ".") {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if !strings.HasSuffix(path, ".kt") && !strings.HasSuffix(path, ".kts") {
+					return nil
+				}
+				data, _ := os.ReadFile(path)
+				p.BuildFiles = append(p.BuildFiles, path)
+				for _, cd := range conventionDeps(stripComments(string(data)), cat) {
+					addDep(cd.coord, cd.platform)
+				}
+				return nil
+			})
+		}
+	}
 	if p.CompileSdk == 0 && isAndroid(root, modules) {
 		// set by a convention plugin: look in build-logic / buildSrc sources
-		for _, dir := range []string{"build-logic", "buildSrc", "gradle/build-logic", "convention-plugins"} {
+		for _, dir := range conventionDirs {
 			filepath.WalkDir(filepath.Join(root, dir), func(path string, d os.DirEntry, err error) error {
 				if err != nil || d.IsDir() || !(strings.HasSuffix(path, ".kt") || strings.HasSuffix(path, ".kts") || strings.HasSuffix(path, ".gradle")) {
 					return nil
@@ -339,6 +363,67 @@ func LoadProject(root string) *Project {
 	}
 	sort.Strings(p.LocalJars)
 	return p
+}
+
+// conventionDirs are the directories holding precompiled/convention plugin sources.
+var conventionDirs = []string{"build-logic", "buildSrc", "gradle/build-logic", "convention-plugins"}
+
+type conventionDep struct {
+	coord    Coord
+	platform bool
+}
+
+var (
+	// "implementation"(...) or add("implementation", ...) inside plugin code
+	reConvConfig = regexp.MustCompile(`(?:"([a-zA-Z]*(?:[iI]mplementation|[aA]pi|[cC]ompileOnly|[rR]untimeOnly))"\s*\(|\badd\s*\(\s*"([a-zA-Z]*(?:[iI]mplementation|[aA]pi|[cC]ompileOnly|[rR]untimeOnly))"\s*,)`)
+	reFindLib    = regexp.MustCompile(`findLibrary\s*\(\s*"([^"]+)"\s*\)`)
+	reLibVal     = regexp.MustCompile(`va[lr]\s+(\w+)\s*(?::[^=]+)?=\s*[A-Za-z0-9_.]*findLibrary\s*\(\s*"([^"]+)"\s*\)`)
+)
+
+// conventionDeps finds dependencies declared from plugin code, such as
+// `"implementation"(libs.findLibrary("room.runtime").get())`, resolving them through the catalog.
+func conventionDeps(src string, cat *catalog) []conventionDep {
+	vars := map[string]string{}
+	for _, m := range reLibVal.FindAllStringSubmatch(src, -1) {
+		vars[m[1]] = m[2]
+	}
+	var out []conventionDep
+	for _, loc := range reConvConfig.FindAllStringSubmatchIndex(src, -1) {
+		start := loc[1]
+		depth := 1
+		end := start
+		for end < len(src) && depth > 0 {
+			switch src[end] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			}
+			end++
+		}
+		stmt := src[start:end]
+		platform := strings.Contains(stmt, "platform(")
+		var aliases []string
+		for _, m := range reFindLib.FindAllStringSubmatch(stmt, -1) {
+			aliases = append(aliases, m[1])
+		}
+		for name, alias := range vars {
+			if regexp.MustCompile(`\b` + name + `\b`).MatchString(stmt) {
+				aliases = append(aliases, alias)
+			}
+		}
+		for _, a := range aliases {
+			if c, ok := cat.libs[normAlias(a)]; ok {
+				out = append(out, conventionDep{c, platform})
+			}
+		}
+		for _, q := range reQuoted.FindAllStringSubmatch(stmt, -1) {
+			if c, ok := ParseCoord(q[1]); ok && c.Version != "" && !strings.ContainsAny(q[1], " /") {
+				out = append(out, conventionDep{c, platform})
+			}
+		}
+	}
+	return out
 }
 
 // LatestAPI asks for the newest published Android platform.
