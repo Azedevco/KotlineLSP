@@ -55,7 +55,11 @@ func (r *Resolver) UnsafeCall(f *File, j int) (Type, bool) {
 		if !r.stableNullable(f, end, start) {
 			return Type{}, false
 		}
-		if r.hasNullEvidence(f, end, strings.Trim(code[end].Text, "`"), j) {
+		if st, ok := r.flowNullable(f, start, end); ok {
+			if st != sN {
+				return Type{}, false
+			}
+		} else if r.hasNullEvidence(f, end, strings.Trim(code[end].Text, "`"), j) {
 			return Type{}, false
 		}
 	}
