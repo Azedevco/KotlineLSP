@@ -71,7 +71,12 @@ func (r *Resolver) targetFull(f *File, tg Target, call bool, recv Type, cs *call
 			t.Args = cs.typeArgs
 		}
 		return t
-	case d.Kind == kotlin.KindTypeAlias || d.Delegated || d.HasModifier("vararg"):
+	case d.Kind == kotlin.KindTypeAlias || d.HasModifier("vararg"):
+		return Type{}
+	case d.Delegated && d.Type == "":
+		if dt, ok := r.delegatedType(tg, depth); ok {
+			return dt
+		}
 		return Type{}
 	case d.Kind == kotlin.KindLambdaParam:
 		return r.lambdaParamType(tg.File, d)

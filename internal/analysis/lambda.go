@@ -371,7 +371,7 @@ func (r *Resolver) calleeCandidates(f *File, cs callSite) ([]callCand, bool) {
 			recv = recv.NonNull() // smart-cast by a null check: `if (x != null) x.let { ... }`
 		}
 		seen := map[*kotlin.Decl]bool{}
-		for _, tg := range r.resolveIdentAt(f, c) {
+		for _, tg := range r.qualifiedTargets(f, c, TypeRef{Name: recv.Name, Static: ref.Static}) {
 			out = append(out, callCand{T: tg, Recv: recv})
 			seen[tg.Decl] = true
 		}
@@ -490,6 +490,21 @@ func (r *Resolver) computeSig(f *File, k int) lambdaSig {
 	var sigs []lambdaSig
 	for _, cd := range cands {
 		d := cd.T.Decl
+		if d.Kind == kotlin.KindTypeAlias {
+			continue // `kotlin.Comparator`: stands for the interface candidate
+		}
+		if d.Kind == kotlin.KindInterface {
+			// `Runnable { ... }`, `Comparator { a, b -> ... }`: the SAM constructor
+			ft, ok := r.samFuncType(cd.T.File, Type{Name: d.Name, Args: cs.typeArgs})
+			if !ok || hasHeader && len(ft.Params) != arity || !hasHeader && len(ft.Params) > 1 {
+				return lambdaSig{}
+			}
+			sigs = append(sigs, lambdaSig{Known: true, Params: ft.Params, Ret: ft.Ret})
+			continue
+		}
+		if d.Kind == kotlin.KindFunction && len(d.Params) == 0 && !arityOK(code, cs, d) {
+			continue // `Iterable<T>.firstOrNull()`: an overload that takes no arguments cannot take this lambda
+		}
 		if d.Kind != kotlin.KindFunction && d.Kind != kotlin.KindConstructor || len(d.Params) == 0 {
 			return lambdaSig{} // class constructors, invoke operators, ...: not modelled
 		}
@@ -514,7 +529,13 @@ func (r *Resolver) computeSig(f *File, k int) lambdaSig {
 		}
 		pt := ParseType(p.Type).MarkParams(r.paramNamer(d))
 		if pt.Func == nil {
-			continue // SAM interface or generic parameter: ignored when a function-typed overload fits
+			// a SAM interface (`Runnable`, `View.OnClickListener`, a Kotlin `fun interface`) takes the
+			// lambda as its single abstract method; a generic parameter says nothing
+			ft, ok := r.samFuncType(cd.T.File, pt)
+			if !ok {
+				continue
+			}
+			pt = Type{Func: ft}
 		}
 		if n := len(pt.Func.Params); hasHeader && n != arity || !hasHeader && n > 1 {
 			continue
@@ -926,6 +947,19 @@ type scopedKey struct {
 }
 
 func (r *Resolver) scopedClassesUncached(from *File, name string) []Target {
+	if from == r.W.builtins {
+		// the bundled stubs refer to the standard library's own classes (`List`, `StringBuilder`),
+		// whose real declarations, when indexed, replace the partial stubs
+		if cc, ok := r.classCandidates(name); ok {
+			real := true
+			for _, c := range cc {
+				real = real && c.File != r.W.builtins
+			}
+			if real {
+				return cc
+			}
+		}
+	}
 	var out []Target
 	for _, c := range r.LookupType(from, name) {
 		if c.Decl.Kind == kotlin.KindTypeAlias {
@@ -1096,31 +1130,80 @@ func (r *Resolver) bindLambdaRet(f *File, cs callSite, fn Target, tps map[string
 		return
 	}
 	pt := ParseType(d.Params[len(d.Params)-1].Type).MarkParams(r.paramNamer(d))
-	if pt.Func == nil || !pt.Func.Ret.Param || !tps[pt.Func.Ret.Name] {
+	if pt.Func == nil {
 		return
 	}
-	if _, ok := bind[pt.Func.Ret.Name]; ok {
+	retName := pt.Func.Ret.Name
+	if !pt.Func.Ret.Param || !tps[retName] {
+		// the coroutine builders' stubs erase the lambda result to `Any?`
+		// (`withContext(ctx, block: suspend CoroutineScope.() -> Any?): T`): it is the function's own type parameter
+		pkg := ""
+		if fn.File != nil {
+			pkg = r.W.PackageOf(fn.File)
+		}
+		if !strings.HasPrefix(pkg, "kotlinx.coroutines") || pt.Func.Ret.Name != "Any" || !pt.Func.Ret.Nullable || len(d.TypeParams) != 1 {
+			return
+		}
+		retName = d.TypeParams[0].Name
+		if rt := ParseType(d.Type).MarkParams(r.paramNamer(d)); !mentionsParam(rt, retName) {
+			return
+		}
+	}
+	if _, ok := bind[retName]; ok {
 		return
 	}
 	code := f.Code()
 	closeIdx := matchFwd(code, cs.lam)
-	if closeIdx < 0 || closeIdx-1 <= cs.lam {
+	if closeIdx < 0 {
 		return
 	}
-	last := closeIdx - 1
-	ref, st, ok := r.certainFrom(f, last, 1)
-	if !ok || st <= cs.lam || ref.Static != nil || !ref.Full.Known() || ref.Full.Name == "Nothing" {
-		return
-	}
-	// the expression must be the whole last statement
-	prev := code[st-1]
-	if prev.Kind != kotlin.LBrace || st-1 != cs.lam {
-		sep := f.Doc.Text[prev.End:code[st].Start]
-		arrow := prev.Kind == kotlin.Op && prev.Text == "->"
-		semi := prev.Kind == kotlin.Op && prev.Text == ";"
-		if !strings.Contains(sep, "\n") && !arrow && !semi {
+	// the body starts after the header's `->`
+	bodyOpen := cs.lam
+	if _, hasArrow := lambdaHeader(code, cs.lam); hasArrow {
+		nest := 0
+		for k := cs.lam + 1; k < closeIdx; k++ {
+			switch code[k].Kind {
+			case kotlin.LParen, kotlin.LBracket:
+				nest++
+			case kotlin.RParen, kotlin.RBracket:
+				nest--
+			case kotlin.Op:
+				if code[k].Text == ":" && nest == 0 {
+					return // typed parameters: the header's end is ambiguous
+				}
+				if code[k].Text == "->" && nest == 0 {
+					bodyOpen = k
+				}
+			}
+			if bodyOpen != cs.lam {
+				break
+			}
+		}
+		if bodyOpen == cs.lam {
 			return
 		}
 	}
-	bind[pt.Func.Ret.Name] = ref.Full
+	for k := bodyOpen + 1; k+1 < closeIdx; k++ {
+		if code[k].Kind == kotlin.Keyword && code[k].Text == "return" && code[k+1].Kind == kotlin.At {
+			return // labelled returns add to the lambda's result type
+		}
+	}
+	ref, ok := r.certainBlock(f, bodyOpen, closeIdx, 1)
+	if !ok || ref.Static != nil || !ref.Full.Known() || ref.Full.Name == "Nothing" {
+		return
+	}
+	bind[retName] = ref.Full
+}
+
+// mentionsParam reports whether the type parameter name occurs in t.
+func mentionsParam(t Type, name string) bool {
+	if t.Param && t.Name == name {
+		return true
+	}
+	for _, a := range t.Args {
+		if mentionsParam(a, name) {
+			return true
+		}
+	}
+	return false
 }
