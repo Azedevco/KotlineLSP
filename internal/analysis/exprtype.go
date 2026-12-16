@@ -122,3 +122,27 @@ func (r *Resolver) isKotlinAny(f *File) bool {
 	}
 	return false
 }
+
+// declaredFull reports whether the type of the declaration tg (a variable read, or a function
+// called) is written out in a declaration of the project, with no type parameter in it: such a
+// type is exactly what the compiler sees, whatever the expected type at the use site.
+func (r *Resolver) declaredFull(tg Target, call bool) bool {
+	d := tg.Decl
+	if tg.File == nil || tg.File == r.W.builtins || r.W.IsLibrary(tg.File) || d.Type == "" || d.Delegated ||
+		d.HasModifier("vararg") || d.HasModifier("expect") || d.HasModifier("actual") {
+		return false
+	}
+	switch d.Kind {
+	case kotlin.KindProperty, kotlin.KindLocalVariable, kotlin.KindParameter:
+		if call {
+			return false
+		}
+	case kotlin.KindFunction:
+		if !call {
+			return false
+		}
+	default:
+		return false
+	}
+	return ParseType(d.Type).MarkParams(r.paramNamer(d)).Fully()
+}

@@ -147,6 +147,12 @@ type Resolver struct {
 	bodies  map[*kotlin.Decl]*bodyMemo // memo of certainBodyRef
 	synth   map[synKey]*kotlin.Decl    // memo of syntheticMembers
 	tmOrig  map[string]tmClass         // memo of classOrigin
+	// wantAlts asks certainNameSite to leave the per-declaration results of a call whose
+	// overloads disagree on the result type in alts (see UnresolvedMember).
+	wantAlts   bool
+	impMembers map[string][]Target // memo of importedMembers
+	alts       []TypeRef
+	altsAt     int // code index of the callee the alts belong to
 }
 
 // NewResolver creates a resolver bound to the current index.
@@ -158,6 +164,30 @@ func (r *Resolver) LookupType(from *File, name string) []Target {
 		return nil
 	}
 	ts := r.idx.typesOf(name)
+	// a class declared inside a function body is nameable only from its own file; when some other
+	// declaration shares the name, which one is meant depends on the use site: all of them
+	local := false
+	for _, t := range ts {
+		local = local || localDecl(t.Decl)
+	}
+	if local {
+		var keep []Target
+		other := false
+		for _, t := range ts {
+			if localDecl(t.Decl) {
+				if t.File == from {
+					keep = append(keep, t)
+				}
+			} else {
+				other = true
+				keep = append(keep, t)
+			}
+		}
+		if other {
+			return r.followAliases(keep)
+		}
+		ts = keep
+	}
 	if len(ts) <= 1 || from == nil {
 		return r.followAliases(ts)
 	}
@@ -459,6 +489,10 @@ type TypeRef struct {
 	// Scoped: the class declarations Name denotes as seen from the file that declared the
 	// expression's type (nil when not determined); simple names are ambiguous across libraries.
 	Scoped []Target
+	// Declared: Full is exactly the type written in a declaration of the project (no type
+	// parameter substituted, nothing inferred), so its type arguments are not subject to the
+	// expected-type driven inference of generic calls.
+	Declared bool
 }
 
 // ExprTypeEndingAt infers the type of the postfix expression ending at code token j.
@@ -858,6 +892,35 @@ func dedup(ts []Target) []Target {
 	return out
 }
 
+// importedMembers resolves `import a.b.Outer.member`: the functions and properties of the class or
+// object Outer (or its companion) named member.
+func (r *Resolver) importedMembers(path string) []Target {
+	if v, ok := r.impMembers[path]; ok {
+		return v
+	}
+	var out []Target
+	i := strings.LastIndexByte(path, '.')
+	if i > 0 {
+		owner, orig := path[:i], path[i+1:]
+		outer := owner[strings.LastIndexByte(owner, '.')+1:]
+		for _, t := range r.idx.declTypes(outer) {
+			if !IsClassLike(t.Decl) || r.QualifiedName(t) != owner {
+				continue
+			}
+			for _, m := range r.StaticMembers(t) {
+				if m.Decl.Name == orig && (m.Decl.Kind == kotlin.KindFunction || m.Decl.Kind == kotlin.KindProperty) {
+					out = append(out, m)
+				}
+			}
+		}
+	}
+	if r.impMembers == nil {
+		r.impMembers = map[string][]Target{}
+	}
+	r.impMembers[path] = out
+	return out
+}
+
 func (r *Resolver) lookupTopLevel(f *File, name string) []Target {
 	var out []Target
 	for _, d := range f.AST.Decls {
@@ -881,11 +944,14 @@ func (r *Resolver) lookupTopLevel(f *File, name string) []Target {
 		out = append(out, r.idx.topLevelOf(pkg, orig)...)
 		if len(out) == 0 {
 			// nested class import: a.b.Outer.Inner
-			for _, t := range r.idx.typesOf(orig) {
+			for _, t := range r.idx.declTypes(orig) {
 				if strings.HasSuffix(r.QualifiedName(t), "."+orig) && strings.HasPrefix(im.Path, r.W.PackageOf(t.File)) {
 					out = append(out, t)
 				}
 			}
+		}
+		if len(out) == 0 && pkg != "" {
+			out = r.importedMembers(im.Path)
 		}
 		if len(out) > 0 {
 			return out
@@ -1060,7 +1126,7 @@ func (r *Resolver) resolveImportSegment(im kotlin.Import, t kotlin.Token) []Targ
 		return ts
 	}
 	var out []Target
-	for _, t := range r.idx.typesOf(name) {
+	for _, t := range r.idx.declTypes(name) {
 		if r.QualifiedName(t) == im.Path {
 			out = append(out, t)
 		}
@@ -1068,7 +1134,7 @@ func (r *Resolver) resolveImportSegment(im kotlin.Import, t kotlin.Token) []Targ
 	if len(out) > 0 {
 		return out
 	}
-	return r.idx.typesOf(name)
+	return r.idx.declTypes(name)
 }
 
 // TypesNamedPrefix returns all class-like declarations whose name starts with prefix.
@@ -1077,7 +1143,11 @@ func (r *Resolver) TypesNamedPrefix(prefix string) []Target {
 	for _, part := range r.idx.parts() {
 		for n, ts := range part.types {
 			if strings.HasPrefix(n, prefix) {
-				out = append(out, ts...)
+				for _, t := range ts {
+					if !localDecl(t.Decl) { // not importable
+						out = append(out, t)
+					}
+				}
 			}
 		}
 	}

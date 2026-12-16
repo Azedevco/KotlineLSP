@@ -97,6 +97,29 @@ func (x *index) typesOf(name string) []Target {
 	return join(x.types[name], x.lib.types[name])
 }
 
+// declTypes is typesOf without the classes declared inside function bodies (which can be neither
+// imported nor named from another file).
+func (x *index) declTypes(name string) []Target {
+	ts := x.typesOf(name)
+	var out []Target
+	for _, t := range ts {
+		if !localDecl(t.Decl) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// localDecl reports whether d is declared (at any depth) inside a function body or initializer.
+func localDecl(d *kotlin.Decl) bool {
+	for p := d.Parent; p != nil; p = p.Parent {
+		if !IsClassLike(p) && p.Kind != kotlin.KindTypeParameter {
+			return true
+		}
+	}
+	return false
+}
+
 func (x *index) topLevelOf(pkg, name string) []Target {
 	key := pkg + "\x00" + name
 	if x.lib == nil {
@@ -160,6 +183,16 @@ func (x *index) add(f *File, pkg string) {
 		}
 	}
 	addTypes(f.AST.Decls)
+	// classes and objects declared inside function bodies: found by name like any other class
+	// (a same-named class elsewhere makes the name ambiguous, which keeps the checks silent)
+	f.AST.Walk(func(d *kotlin.Decl) bool {
+		if d.Name != "" && (d.Kind == kotlin.KindClass || d.Kind == kotlin.KindInterface || d.Kind == kotlin.KindObject) &&
+			d.Parent != nil && !IsClassLike(d.Parent) && d.Parent.Kind != kotlin.KindTypeParameter {
+			x.types[d.Name] = append(x.types[d.Name], Target{d, f})
+			addTypes(d.Children)
+		}
+		return true
+	})
 	for _, d := range f.AST.Decls {
 		if d.Name == "" || d.Kind == kotlin.KindInit {
 			continue
