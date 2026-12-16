@@ -262,15 +262,17 @@ func (r *Resolver) certainFrom(f *File, j int, depth int) (TypeRef, int, bool) {
 		ref.Full = Type{Name: ref.Name}
 		return ref, start, ref.Name != ""
 	case kotlin.StringEnd:
-		for k := j - 1; k >= 0; k-- {
-			if code[k].Kind == kotlin.StringStart {
-				// nested strings inside templates make this ambiguous; require a flat literal
-				for m := k + 1; m < j; m++ {
-					if code[m].Kind == kotlin.StringStart {
-						return TypeRef{}, -1, false
-					}
+		// the matching opening quote, skipping strings nested in `${...}` templates
+		n := 0
+		for k := j; k >= 0; k-- {
+			switch code[k].Kind {
+			case kotlin.StringEnd:
+				n++
+			case kotlin.StringStart:
+				n--
+				if n == 0 {
+					return TypeRef{Name: "String", Full: Type{Name: "String"}}, k, true
 				}
-				return TypeRef{Name: "String", Full: Type{Name: "String"}}, k, true
 			}
 		}
 		return TypeRef{}, -1, false
@@ -283,7 +285,12 @@ func (r *Resolver) certainFrom(f *File, j int, depth int) (TypeRef, int, bool) {
 				return TypeRef{Name: ts[0].Name, Full: ts[0]}, j, true
 			}
 		}
-		return TypeRef{}, -1, false // super, this@label, null, ...
+		if t.Text == "super" && j+1 < len(code) && code[j+1].Kind == kotlin.Op && code[j+1].Text == "." {
+			if ref, ok := r.superType(f, t.Start); ok {
+				return ref, j, true
+			}
+		}
+		return TypeRef{}, -1, false // this@label, null, ...
 	case kotlin.Op:
 		if t.Text == "!!" {
 			ref, st, ok := r.certainFrom(f, j-1, depth+1)
@@ -308,7 +315,13 @@ func (r *Resolver) certainFrom(f *File, j int, depth int) (TypeRef, int, bool) {
 			return TypeRef{}, -1, false
 		}
 		prev := code[open-1]
+		// a `(` on a new line starts a new statement (a parenthesized expression), not a call
+		newline := strings.Contains(f.Doc.Text[prev.End:code[open].Start], "\n")
 		switch {
+		case newline && prev.Kind != kotlin.Keyword:
+			if ref, ok := r.certainRange(f, open+1, j-1, depth); ok && j-1 > open && ref.Static == nil {
+				return ref, open, true
+			}
 		case prev.Kind == kotlin.Ident:
 			return r.certainNameSite(f, open-1, depth, true, &callSite{open: open, close: j, callee: open - 1})
 		case prev.Kind == kotlin.Op && prev.Text == ">":
@@ -317,16 +330,25 @@ func (r *Resolver) certainFrom(f *File, j int, depth int) (TypeRef, int, bool) {
 				return r.certainNameSite(f, lt-1, depth, true, cs)
 			}
 		default:
-			// parenthesized expression: only `(x as T)` / `(x as? T)` with a simple T
-			if j-2 > open && code[j-2].Kind == kotlin.Keyword && (code[j-2].Text == "as" || code[j-2].Text == "as?") &&
-				code[j-1].Kind == kotlin.Ident {
-				ty := Type{Name: strings.Trim(code[j-1].Text, "`"), Nullable: code[j-2].Text == "as?"}
-				return TypeRef{Name: ty.Name, Full: ty}, open, true
+			// parenthesized expression
+			if endsOperand(prev) || prev.Kind == kotlin.Keyword && (prev.Text == "if" || prev.Text == "while" || prev.Text == "when" ||
+				prev.Text == "for" || prev.Text == "catch" || prev.Text == "fun") || j-1 <= open {
+				break
+			}
+			if ref, ok := r.certainRange(f, open+1, j-1, depth+1); ok && ref.Static == nil {
+				return ref, open, true
 			}
 		}
 		return TypeRef{}, -1, false
+	case kotlin.RBracket:
+		return r.certainIndex(f, j, depth)
 	case kotlin.Ident:
 		if j > 0 && code[j-1].Kind == kotlin.At {
+			if j >= 2 && code[j-2].Kind == kotlin.Keyword && code[j-2].Text == "this" {
+				if ref, ok := r.labelledThis(f, code[j].Start, strings.Trim(code[j].Text, "`")); ok {
+					return ref, j - 2, true
+				}
+			}
 			return TypeRef{}, -1, false
 		}
 		return r.certainName(f, j, depth, false)
@@ -375,7 +397,17 @@ func (r *Resolver) certainNameSite(f *File, j int, depth int, call bool, site *c
 		}
 	}
 	var targets []Target
-	for _, tg := range r.resolveIdentAt(f, j) {
+	var cands []Target
+	if IsQualified(code, j) && code[j-1].Text != "::" && (recv.Name != "" || recvStatic != nil) && f.DeclAtName(code[j].Start) == nil {
+		// the receiver is certain: look the name up on it
+		cands = r.qualifiedTargets(f, j, TypeRef{Name: recv.Name, Static: recvStatic})
+	} else {
+		cands = r.resolveIdentAt(f, j)
+	}
+	if len(cands) == 0 && IsQualified(code, j) && recvStatic == nil && recv.Known() {
+		cands = r.syntheticMembers(recv, strings.Trim(code[j].Text, "`"))
+	}
+	for _, tg := range cands {
 		isFun := tg.Decl.Kind == kotlin.KindFunction || tg.Decl.Kind == kotlin.KindConstructor
 		// `MaterialTheme.x` is the object, `MaterialTheme()` the function of the same name
 		if !call && isFun || call && tg.Decl.Kind == kotlin.KindObject {
@@ -385,6 +417,24 @@ func (r *Resolver) certainNameSite(f *File, j int, depth int, call bool, site *c
 			continue // another overload fits the argument count
 		}
 		targets = append(targets, tg)
+	}
+	if call {
+		// a factory function named like an interface (`MutableStateFlow(x)`): the interface has no constructor
+		hasFn := false
+		for _, tg := range targets {
+			hasFn = hasFn || tg.Decl.Kind == kotlin.KindFunction
+		}
+		if hasFn {
+			var keep []Target
+			for _, tg := range targets {
+				d := tg.Decl
+				if d.Kind == kotlin.KindInterface || d.Kind == kotlin.KindClass && (d.HasModifier("abstract") || d.HasModifier("sealed")) {
+					continue
+				}
+				keep = append(keep, tg)
+			}
+			targets = keep
+		}
 	}
 	if len(targets) == 0 {
 		return TypeRef{}, -1, false
@@ -422,8 +472,16 @@ func (r *Resolver) certainNameSite(f *File, j int, depth int, call bool, site *c
 				tn, bodyRef = body.Name, &body
 			}
 		default:
-			if call || d.Delegated || d.HasModifier("vararg") {
+			if call || d.HasModifier("vararg") {
 				return TypeRef{}, -1, false
+			}
+			if d.Delegated && d.Type == "" {
+				dt, ok := r.delegatedType(tg, depth)
+				if !ok {
+					return TypeRef{}, -1, false
+				}
+				tn, bodyRef = dt.Name, &TypeRef{Name: dt.Name, Full: dt}
+				break
 			}
 			if d.Kind == kotlin.KindLambdaParam {
 				lt := r.lambdaParamType(tg.File, d)
@@ -442,7 +500,11 @@ func (r *Resolver) certainNameSite(f *File, j int, depth int, call bool, site *c
 				tn, bodyRef = body.Name, &body
 			}
 		}
-		full := r.targetFull(f, tg, call, recv, site, depth)
+		recvFor := recv
+		if !IsQualified(code, j) && d.Receiver != "" && (d.Kind == kotlin.KindFunction || d.Kind == kotlin.KindProperty) {
+			recvFor = r.implicitRecvFor(f, tg, code[j].Start)
+		}
+		full := r.targetFull(f, tg, call, recvFor, site, depth)
 		var scoped []Target
 		switch {
 		case IsClassLike(d):
@@ -490,37 +552,61 @@ func (r *Resolver) certainBody(t Target, depth int) bool {
 
 // certainBodyRef is certainBody that also returns the initializer's type.
 func (r *Resolver) certainBodyRef(t Target, depth int) (TypeRef, bool) {
+	if m := r.bodies[t.Decl]; m != nil {
+		return m.ref, m.ok && !m.busy
+	}
+	if r.bodies == nil {
+		r.bodies = map[*kotlin.Decl]*bodyMemo{}
+	}
+	m := &bodyMemo{busy: true}
+	r.bodies[t.Decl] = m
+	m.ref, m.ok = r.certainBodyRefUncached(t, depth)
+	m.busy = false
+	return m.ref, m.ok
+}
+
+// bodyMemo caches the (in)certainty of a declaration's inferred type; busy marks a declaration
+// whose type is being computed (a cycle is unknown).
+type bodyMemo struct {
+	ref  TypeRef
+	ok   bool
+	busy bool
+}
+
+func (r *Resolver) certainBodyRefUncached(t Target, depth int) (TypeRef, bool) {
 	d := t.Decl
 	if t.File != nil && strings.HasPrefix(d.Initializer, "for:") && d.Kind == kotlin.KindLocalVariable {
 		return r.certainForVar(t, depth)
 	}
-	if t.File == nil || d.BodyStart < 0 || d.BodyEnd <= d.BodyStart || strings.HasPrefix(d.Initializer, "for:") {
+	bodyStart, bodyEnd := d.BodyStart, d.BodyEnd
+	if bodyStart < 0 && d.Kind == kotlin.KindProperty && d.GetterEnd > d.GetterStart {
+		bodyStart, bodyEnd = d.GetterStart, d.GetterEnd // `val x get() = expr`
+	}
+	if t.File == nil || bodyStart < 0 || bodyEnd <= bodyStart || strings.HasPrefix(d.Initializer, "for:") {
 		return TypeRef{}, false
 	}
 	code := t.File.Code()
-	k := t.File.CodeIndex(d.BodyEnd)
-	if k > 0 && code[k].Start == d.BodyEnd && code[k-1].End == d.BodyEnd {
+	k := t.File.CodeIndex(bodyEnd)
+	if k > 0 && code[k].Start == bodyEnd && code[k-1].End == bodyEnd {
 		k-- // a token (`;`, `)`) directly follows the body
 	}
-	if k < 0 || code[k].End != d.BodyEnd {
+	if k < 0 || code[k].End != bodyEnd {
 		return TypeRef{}, false
 	}
-	if ref, ok := r.certainBodyOp(t, code, k, depth); ok {
-		return ref, true
+	b0 := t.File.CodeIndex(bodyStart)
+	for b0 >= 0 && b0 < len(code) && code[b0].Start < bodyStart {
+		b0++
 	}
-	ref, start, ok := r.certainFrom(t.File, k, depth+1)
-	if !ok || start < 0 {
+	if b0 < 0 || b0 >= len(code) {
 		return TypeRef{}, false
 	}
-	// the expression must start the body (after `=` when the span includes it)
-	first := start
-	for first > 0 && code[first-1].Start >= d.BodyStart {
-		first--
+	if code[b0].Kind == kotlin.Op && code[b0].Text == "=" {
+		b0++
 	}
-	if first < start && !(first == start-1 && code[first].Kind == kotlin.Op && code[first].Text == "=") {
+	if b0 > k {
 		return TypeRef{}, false
 	}
-	return ref, true
+	return r.certainRange(t.File, b0, k, depth)
 }
 
 // UnresolvedMember reports whether the identifier at code index j (preceded by `.` or `?.`)
@@ -577,10 +663,23 @@ func (r *Resolver) UnresolvedMember(f *File, j int) bool {
 		scoped := ti == 0 && len(ref.Scoped) > 0 && ref.Name == tn
 		if scoped {
 			// the type as the declaring file sees it, rather than every class of that simple name
-			cands, ok = ref.Scoped, true
+			cands, ok = r.realClasses(ref.Scoped), true
 		}
 		if !ok {
 			return false
+		}
+		if n := len(ref.Full.Args); !scoped && ti == 0 && n > 0 && ref.Full.Name == tn {
+			// `List<T>` is not an annotation `List`, whatever shares the simple name: arities must agree
+			var same []Target
+			for _, c := range cands {
+				if len(c.Decl.TypeParams) == n {
+					same = append(same, c)
+				}
+			}
+			if len(same) == 0 {
+				return false
+			}
+			cands = same
 		}
 		for _, c := range cands {
 			if scoped && !r.completeScoped(c, 0, map[*kotlin.Decl]bool{}) || !scoped && !r.complete(c, 0, map[*kotlin.Decl]bool{}) {
@@ -1018,4 +1117,34 @@ func sameTargets(a, b []Target) bool {
 		}
 	}
 	return true
+}
+
+// realClasses replaces bundled builtin stubs among ts (`class StringBuilder`) by the
+// standard library's / platform's real declarations of the same name when those are indexed.
+func (r *Resolver) realClasses(ts []Target) []Target {
+	has := false
+	for _, t := range ts {
+		has = has || t.File == r.W.builtins
+	}
+	if !has {
+		return ts
+	}
+	var out []Target
+	for _, t := range ts {
+		if t.File != r.W.builtins {
+			out = append(out, t)
+			continue
+		}
+		cc, ok := r.classCandidates(t.Decl.Name)
+		if !ok {
+			return ts
+		}
+		for _, c := range cc {
+			if c.File == r.W.builtins {
+				return ts
+			}
+		}
+		out = append(out, cc...)
+	}
+	return out
 }
