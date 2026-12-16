@@ -120,6 +120,7 @@ func (s *Server) loadLibrariesSync(dir string, logf func(string, ...any)) {
 		srcs[i] = analysis.LibSource{Path: st.Path, Source: st.Source}
 	}
 	s.ws.SetLibraries(srcs)
+	s.ws.SetLibraryResources(libraryResources(cp))
 	for _, l := range cp.Libraries {
 		if strings.HasPrefix(l, "org.jetbrains.kotlin:kotlin-stdlib:") {
 			s.libsReady = true

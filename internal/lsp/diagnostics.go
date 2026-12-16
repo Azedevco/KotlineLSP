@@ -1,6 +1,8 @@
 package lsp
 
 import (
+	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -19,6 +21,9 @@ var implicitOperators = map[string]bool{
 
 func (s *Server) diagnostics(f *analysis.File) []Diagnostic {
 	out := []Diagnostic{}
+	if analysis.IsGeneratedPath(analysis.URIToPath(f.URI)) {
+		return out // build-tool output (build/generated/...): indexed, never diagnosed
+	}
 	doc := f.Doc
 	for _, e := range f.AST.Errors {
 		sev := SevError
@@ -282,6 +287,14 @@ func (s *Server) unresolvedDiagnostics(f *analysis.File) []Diagnostic {
 	var out []Diagnostic
 	r := s.ws.NewResolver()
 	if !r.ImportsResolved(f) {
+		if os.Getenv("KLS_DEBUG_GATE") != "" {
+			fmt.Fprintf(os.Stderr, "gate-skip %s\n", f.URI)
+			for _, im := range f.AST.Imports {
+				if im.Path != "" && !r.ImportResolvedPublic(im) {
+					fmt.Fprintf(os.Stderr, "gate-skip-import %s\n", im.Path)
+				}
+			}
+		}
 		return nil
 	}
 	code := f.Code()
