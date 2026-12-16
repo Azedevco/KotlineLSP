@@ -26,6 +26,9 @@ func CheckFiles(paths []string, out io.Writer) int {
 			return 2
 		}
 		if st.IsDir() {
+			if abs, err := filepath.Abs(p); err == nil {
+				p = abs
+			}
 			s.ws.LoadDir(p, 1<<30)
 			continue
 		}

@@ -636,8 +636,8 @@ func (r *Resolver) callChecks(f *File, limited bool) []CallProblem {
 			out = append(out, ps...)
 		}
 	}
+	out = append(out, r.initializerChecks(f, limited)...)
 	if !limited {
-		out = append(out, r.initializerChecks(f)...)
 		out = append(out, r.typeMismatchChecks(f)...)
 	}
 	return out
@@ -1223,27 +1223,52 @@ func mismatch(k litKind, e expectedType, start, end int, code string) CallProble
 		return CallProblem{Start: start, End: end, Code: code,
 			Message: "Initializer type mismatch: expected '" + e.display + "', actual '" + k.typeName() + "'."}
 	}
+	if code == "RETURN_TYPE_MISMATCH" {
+		return CallProblem{Start: start, End: end, Code: code,
+			Message: "Return type mismatch: expected '" + e.display + "', actual '" + k.typeName() + "'."}
+	}
 	return CallProblem{Start: start, End: end, Code: code,
 		Message: "Argument type mismatch: actual type is '" + k.typeName() + "', but '" + e.display + "' was expected."}
 }
 
-// initializerChecks flags `val x: Int = "abc"`.
-func (r *Resolver) initializerChecks(f *File) []CallProblem {
+// initializerChecks flags a single literal that cannot be the declared type:
+// `val x: Int = "abc"`, `fun f(): Int = "abc"` and `return "abc"` in a function returning Int.
+// limited (no libraries indexed) only judges builtin scalar types the file does not import.
+func (r *Resolver) initializerChecks(f *File, limited bool) []CallProblem {
 	var out []CallProblem
 	code := f.Code()
+	check := func(ts []kotlin.Token, typ string, scope *kotlin.Decl, kind string) {
+		k := classifyLiteral(ts)
+		if k == litNone {
+			return
+		}
+		e, ok := r.resolveExpected(typ, scope, 0)
+		if !ok || !literalRejected(r, k, e) {
+			return
+		}
+		if limited && (!scalarTypes[e.base] || importsName(f, e.base)) {
+			return
+		}
+		out = append(out, mismatch(k, e, ts[0].Start, ts[len(ts)-1].End, kind))
+	}
 	f.AST.Walk(func(d *kotlin.Decl) bool {
-		if (d.Kind != kotlin.KindProperty && d.Kind != kotlin.KindLocalVariable) || d.Type == "" || d.Initializer == "" ||
-			d.Delegated || d.Implicit || d.BodyStart < 0 || d.BodyEnd <= d.BodyStart ||
+		if d.Type == "" || d.Initializer == "" || d.Delegated || d.Implicit || d.BodyStart < 0 || d.BodyEnd <= d.BodyStart ||
 			strings.HasPrefix(d.Initializer, "for:") || strings.HasPrefix(d.Initializer, "catch:") {
+			return true
+		}
+		kind := "INITIALIZER_TYPE_MISMATCH"
+		switch d.Kind {
+		case kotlin.KindProperty, kotlin.KindLocalVariable:
+		case kotlin.KindFunction:
+			if d.Name == "" {
+				return true
+			}
+			kind = "RETURN_TYPE_MISMATCH"
+		default:
 			return true
 		}
 		a, b := f.CodeIndex(d.BodyStart), f.CodeIndex(d.BodyEnd-1)
 		if a < 0 || b < a || code[a].Start != d.BodyStart || code[b].End != d.BodyEnd {
-			return true
-		}
-		ts := code[a : b+1]
-		k := classifyLiteral(ts)
-		if k == litNone {
 			return true
 		}
 		scope := d.Parent
@@ -1254,12 +1279,40 @@ func (r *Resolver) initializerChecks(f *File) []CallProblem {
 				}
 			}
 		}
-		e, ok := r.resolveExpected(d.Type, scope, 0)
-		if !ok || !literalRejected(r, k, e) {
-			return true
+		if d.Kind == kotlin.KindFunction {
+			scope = d
 		}
-		out = append(out, mismatch(k, e, ts[0].Start, ts[len(ts)-1].End, "INITIALIZER_TYPE_MISMATCH"))
+		check(code[a:b+1], d.Type, scope, kind)
 		return true
 	})
+	for j, t := range code {
+		if t.Kind != kotlin.Keyword || t.Text != "return" || j+1 >= len(code) || code[j+1].Kind == kotlin.At ||
+			strings.Contains(f.Doc.Text[t.End:code[j+1].Start], "\n") {
+			continue
+		}
+		chain := Enclosing(f, t.Start)
+		if len(chain) == 0 {
+			continue
+		}
+		fn := chain[len(chain)-1]
+		if fn.Kind != kotlin.KindFunction || fn.Name == "" || fn.Type == "" || fn.Initializer != "" {
+			continue
+		}
+		last := stmtEndFrom(f, j+1)
+		if last <= j {
+			continue
+		}
+		check(code[j+1:last+1], fn.Type, fn, "RETURN_TYPE_MISMATCH")
+	}
 	return out
+}
+
+// importsName reports whether the file imports something named (or aliased as) name.
+func importsName(f *File, name string) bool {
+	for _, im := range f.AST.Imports {
+		if !im.Star && im.Name() == name {
+			return true
+		}
+	}
+	return false
 }
