@@ -176,6 +176,7 @@ type Error struct {
 	Start, End int
 	Msg        string
 	Warning    bool
+	Code       string // stable diagnostic code; empty means plain SYNTAX
 }
 
 // File is a parsed Kotlin file.

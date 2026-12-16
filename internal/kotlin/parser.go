@@ -44,6 +44,7 @@ func Parse(src string, script bool) *File {
 	p.toks = append(p.toks, ptok{Token: Token{Kind: EOF, Start: len(src), End: len(src)}, NL: true})
 	checkBrackets(p.toks, f)
 	p.parseFile()
+	checkAdjacentOperands(p.toks, f)
 	return f
 }
 

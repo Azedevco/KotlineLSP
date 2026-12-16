@@ -34,7 +34,11 @@ func (s *Server) diagnostics(f *analysis.File) []Diagnostic {
 		if end <= e.Start {
 			end = e.Start
 		}
-		out = append(out, Diagnostic{Range: doc.Range(e.Start, end), Severity: sev, Source: "kotlin", Message: e.Msg, Code: "SYNTAX"})
+		code := e.Code
+		if code == "" {
+			code = "SYNTAX"
+		}
+		out = append(out, Diagnostic{Range: doc.Range(e.Start, end), Severity: sev, Source: "kotlin", Message: e.Msg, Code: code})
 	}
 	// semantic checks are noisy on broken files; still run them, they are conservative
 	out = append(out, s.importDiagnostics(f)...)
