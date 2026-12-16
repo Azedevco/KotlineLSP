@@ -49,7 +49,7 @@ func checkAdjacentOperands(toks []ptok, f *File) {
 			switch {
 			case len(stack) < hdrDepth:
 				hdr = false
-			case len(stack) == hdrDepth && (t.Kind == LBrace || t.Kind == EOF || (t.Kind == Op && ((t.Text == "=" && !hdrAlias) || t.Text == ";"))):
+			case len(stack) == hdrDepth && (t.Kind == EOF || (t.Kind == Op && ((t.Text == "=" && !hdrAlias) || t.Text == ";"))):
 				hdr = false
 			case len(stack) == hdrDepth && t.NL && !(t.Text == ":" || t.Text == "," || t.Text == "=" || isKw(t, "where") || isKw(t, "by")):
 				hdr = false
@@ -93,6 +93,14 @@ func checkAdjacentOperands(toks []ptok, f *File) {
 						Msg: "Syntax error: unexpected '" + t.Text + "' after '" + prev.Text + "'"})
 				}
 			}
+		}
+
+		// a stray comma directly in a statement block: `Foo(a),` inside a lambda or body
+		if t.Kind == Op && t.Text == "," && !hdr && !inSkip() && len(stack) > 0 && stack[len(stack)-1].kind == LBrace &&
+			!stack[len(stack)-1].class && (prev.Kind == RParen || prev.Kind == RBracket || prev.Kind == RBrace || isLiteralEnd(prev.Kind)) &&
+			!arrowAhead(toks, i) {
+			f.Errors = append(f.Errors, Error{Start: t.Start, End: t.End, Code: CodeAdjacentOperands,
+				Msg: "Syntax error: unexpected ','"})
 		}
 
 		switch t.Kind {
@@ -144,4 +152,28 @@ func isAnnotationArgs(toks []ptok, i int) bool {
 		return true
 	}
 	return j >= 1 && toks[j-1].Kind == At
+}
+
+// arrowAhead reports whether a `->` follows toks[i] in the same brace before it closes:
+// lambda parameter lists and when-branch conditions use commas legitimately.
+func arrowAhead(toks []ptok, i int) bool {
+	depth := 0
+	for j := i + 1; j < len(toks); j++ {
+		switch t := toks[j]; t.Kind {
+		case LParen, LBracket, LBrace, TemplateStart:
+			depth++
+		case RParen, RBracket, RBrace, TemplateEnd:
+			depth--
+			if depth < 0 {
+				return false
+			}
+		case EOF:
+			return false
+		case Op:
+			if depth == 0 && t.Text == "->" {
+				return true
+			}
+		}
+	}
+	return false
 }

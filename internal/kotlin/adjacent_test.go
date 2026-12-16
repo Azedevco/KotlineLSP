@@ -121,3 +121,32 @@ line""" + "x"`,
 		}
 	}
 }
+
+func TestStrayCommaInBlock(t *testing.T) {
+	bad := []string{
+		"fun f() { g {\n    Bar(title = { T(\"x\") }),\n    actions = { }\n} }\n",
+		"fun f() { a(1), b(2) }\n",
+	}
+	for _, src := range bad {
+		if n := adjCount(src); n != 1 {
+			t.Errorf("%q: %d errors, want 1", src, n)
+		}
+	}
+	good := []string{
+		"fun f() { g { a, b -> a + b } }\n",
+		"fun f() { g { (a, b), c -> a } }\n",
+		"fun f(x: Int) { when (x) { f(1), f(2) -> 1\n else -> 2 } }\n",
+		"fun f() { val m: Map<String, Int> = mapOf() }\n",
+		"fun f() { val m: Map<Pair<A, B>, C> = mapOf() }\n",
+		"fun f() { val (a, b) = p }\n",
+		"fun f() { listOf(1, 2).forEach { } }\n",
+		"enum class E { A(1), B(2) }\n",
+		"fun f() { class L : A(), B }\n",
+		"fun f() { foo<List<Int>, String>(1) }\n",
+	}
+	for _, src := range good {
+		if n := adjCount(src); n != 0 {
+			t.Errorf("%q: %d errors, want 0", src, n)
+		}
+	}
+}

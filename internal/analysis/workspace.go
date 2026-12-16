@@ -61,6 +61,9 @@ type index struct {
 	memberExts map[string][]Target
 	// names: every declared (non-local) name, for "does this name exist at all" checks.
 	names map[string]bool
+	// inner: names declared other than at top level (members, parameters), package segments
+	// and Java names; a name only declared top-level is visible only through imports.
+	inner map[string]bool
 	// funcs: name -> every function declared with that name (top level, member, member extension);
 	// nonFunc: names that are also declared as something other than a function (property, class,
 	// parameter, enum entry, ...), which may be invoked with a trailing lambda too.
@@ -75,7 +78,7 @@ type index struct {
 
 func newIndex(gen int) *index {
 	return &index{gen: gen, types: map[string][]Target{}, topLevel: map[string][]Target{},
-		byName: map[string][]Target{}, exts: map[string][]Target{}, memberExts: map[string][]Target{}, names: map[string]bool{}, funcs: map[string][]Target{}, nonFunc: map[string]bool{},
+		byName: map[string][]Target{}, exts: map[string][]Target{}, memberExts: map[string][]Target{}, names: map[string]bool{}, inner: map[string]bool{}, funcs: map[string][]Target{}, nonFunc: map[string]bool{},
 		pkgs: map[string]bool{}}
 }
 
@@ -157,6 +160,11 @@ func (x *index) hasName(name string) bool {
 	return x.names[name] || x.lib != nil && x.lib.names[name]
 }
 
+// hasInnerName reports whether name is declared anywhere other than only at top level.
+func (x *index) hasInnerName(name string) bool {
+	return x.inner[name] || x.lib != nil && x.lib.inner[name]
+}
+
 func (x *index) hasPackage(pkg string) bool {
 	return x.pkgs[pkg] || x.lib != nil && x.lib.pkgs[pkg]
 }
@@ -209,6 +217,14 @@ func (x *index) add(f *File, pkg string) {
 		for _, d := range ds {
 			if d.Name != "" {
 				x.names[d.Name] = true
+				// nested classes are reached unqualified only inside their outer class (which
+				// Lookup models) or through an import, so they do not count as inner names
+				// members of objects are reached unqualified only inside the object or a
+				// lambda/with receiver, both modelled by Lookup / inReceiverLambda
+				inObject := d.Parent != nil && d.Parent.Kind == kotlin.KindObject
+				if (inClass || d.Parent != nil) && !IsClassLike(d) && !inObject || d.Kind == kotlin.KindTypeAlias {
+					x.inner[d.Name] = true
+				}
 				if d.Kind == kotlin.KindFunction {
 					x.funcs[d.Name] = append(x.funcs[d.Name], Target{d, f})
 				} else {
@@ -221,6 +237,7 @@ func (x *index) add(f *File, pkg string) {
 			for _, p := range d.Params {
 				if p.Name != "" {
 					x.names[p.Name] = true
+					x.inner[p.Name] = true
 					x.nonFunc[p.Name] = true
 				}
 			}
@@ -234,6 +251,7 @@ func (x *index) add(f *File, pkg string) {
 	for _, seg := range strings.Split(pkg, ".") {
 		if seg != "" {
 			x.names[seg] = true // fully qualified references start with a package name
+			x.inner[seg] = true
 		}
 	}
 }
@@ -539,6 +557,7 @@ func (w *Workspace) index() *index {
 	w.mu.RLock()
 	for n := range w.javaNames {
 		idx.names[n] = true
+		idx.inner[n] = true
 	}
 	w.mu.RUnlock()
 	for _, f := range files {
@@ -592,4 +611,13 @@ func (w *Workspace) PackageOf(f *File) string {
 		return ""
 	}
 	return f.AST.Package
+}
+
+// byNameAll returns top-level declarations named name in the workspace and libraries.
+func (x *index) byNameAll(name string) []Target {
+	var out []Target
+	for _, p := range x.parts() {
+		out = append(out, p.byName[name]...)
+	}
+	return out
 }

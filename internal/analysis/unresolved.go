@@ -851,7 +851,10 @@ func (r *Resolver) UnresolvedName(f *File, j int) bool {
 		return false
 	}
 	name := strings.Trim(strings.TrimLeft(t.Text, "$"), "`")
-	if name == "" || softNames[name] || generatedName(name) && !r.genNameExact(name) || r.idx.hasName(name) {
+	if name == "" || softNames[name] || generatedName(name) && !r.genNameExact(name) || r.idx.hasInnerName(name) {
+		return false
+	}
+	if r.idx.hasName(name) && !r.topLevelOnlyElsewhere(f, name) {
 		return false
 	}
 	if t.Kind == kotlin.Ident {
@@ -895,6 +898,30 @@ func (r *Resolver) UnresolvedName(f *File, j int) bool {
 	}
 	if t.Kind == kotlin.Ident && r.inReceiverLambda(f, j) {
 		return false // may be a member of an implicit receiver we cannot see (builder DSLs)
+	}
+	return true
+}
+
+// topLevelOnlyElsewhere reports whether every declaration of name is a top-level declaration
+// in a known package that f neither is in nor imports: Kotlin cannot see it unqualified.
+func (r *Resolver) topLevelOnlyElsewhere(f *File, name string) bool {
+	ts := r.idx.byNameAll(name)
+	if len(ts) == 0 {
+		return false
+	}
+	for _, t := range ts {
+		if t.Decl.Parent != nil || t.File == nil || r.W.IsBuiltin(t.File) {
+			return false
+		}
+		pkg := r.W.PackageOf(t.File)
+		if pkg == "" || pkg == r.W.PackageOf(f) || isDefaultImport(pkg) {
+			return false
+		}
+		for _, im := range f.AST.Imports {
+			if im.Star && im.Path == pkg || !im.Star && strings.HasSuffix(im.Path, "."+name) {
+				return false
+			}
+		}
 	}
 	return true
 }
