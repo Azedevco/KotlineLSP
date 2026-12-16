@@ -282,6 +282,9 @@ var defaultImportSet = func() map[string]bool {
 
 func isDefaultImport(pkg string) bool { return defaultImportSet[pkg] }
 
+// IsDefaultImportPkg reports whether pkg is implicitly imported into every Kotlin file.
+func IsDefaultImportPkg(pkg string) bool { return defaultImportSet[pkg] }
+
 // Members returns the members of a class-like declaration, including inherited ones.
 func (r *Resolver) Members(t Target) []Target {
 	var out []Target

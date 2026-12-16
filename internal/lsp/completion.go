@@ -146,6 +146,16 @@ func (s *Server) completion(p CompletionParams) *CompletionList {
 			var members []analysis.Target
 			if recv.Static != nil {
 				members = r.StaticMembers(*recv.Static)
+				// `Modifier.` : a companion object that extends types gets their extensions
+				for _, c := range recv.Static.Decl.Children {
+					if c.Kind == kotlin.KindObject && c.HasModifier("companion") {
+						for _, st := range c.Supertypes {
+							if b := analysis.BaseType(st); b != "" {
+								members = append(members, r.Extensions(f, b, "")...)
+							}
+						}
+					}
+				}
 			}
 			if recv.Name != "" && (recv.Static == nil || recv.Static.Decl.Kind == kotlin.KindObject) {
 				for _, ct := range r.LookupType(f, recv.Name) {
@@ -172,7 +182,12 @@ func (s *Server) completion(p CompletionParams) *CompletionList {
 				if strings.HasSuffix(before, "::") && false {
 					continue
 				}
-				add(s.itemFor(r, m, sortKey(1, i), nil))
+				var edits []TextEdit
+				if m.Decl.Parent == nil && m.Decl.Receiver != "" && !s.ws.IsBuiltin(m.File) &&
+					!analysis.IsDefaultImportPkg(s.ws.PackageOf(m.File)) {
+					edits = s.autoImport(f, m) // top-level extension from another package
+				}
+				add(s.itemFor(r, m, sortKey(1, i), edits))
 			}
 			return list
 		}
