@@ -210,6 +210,11 @@ func (r *Resolver) exprMismatch(f *File, first, last int, e Type) (Type, bool) {
 	}
 	a := ref.Full
 	nonNullBad := r.classIncompatible(a.NonNull(), e.NonNull(), true, ref.Scoped)
+	genericBad := false
+	if !nonNullBad && ref.Declared && len(e.Args) > 0 {
+		genericBad = r.genericMismatch(a, e)
+		nonNullBad = genericBad
+	}
 	nullBad := !nonNullBad && a.Nullable && !e.Nullable && r.classOrigin(e.Name).origin != tmNone &&
 		r.classOrigin(a.Name).origin != tmNone && !tmFuncLike(e.Name) && e.Name != "Nothing"
 	if !nonNullBad && !nullBad {
@@ -236,12 +241,12 @@ func (r *Resolver) exprMismatch(f *File, first, last int, e Type) (Type, bool) {
 		}
 	}
 	if nonNullBad {
-		if literal && !r.classIncompatible(a.NonNull(), e.NonNull(), false, ref.Scoped) {
+		if literal && !genericBad && !r.classIncompatible(a.NonNull(), e.NonNull(), false, ref.Scoped) {
 			return Type{}, false
 		}
 		return a, true
 	}
-	if r.nullableCertain(f, first, last) {
+	if r.nullableRange(f, first, last, 0) {
 		return a, true
 	}
 	return Type{}, false
@@ -320,16 +325,16 @@ func tmProblem(code string, a, e Type, start, end int) CallProblem {
 	switch code {
 	case "ARGUMENT_TYPE_MISMATCH":
 		return CallProblem{Start: start, End: end, Code: code,
-			Message: "Argument type mismatch: actual type is '" + a.String() + "', but '" + e.String() + "' was expected."}
+			Message: "Argument type mismatch: actual type is '" + a.StringVar() + "', but '" + e.StringVar() + "' was expected."}
 	case "ASSIGNMENT_TYPE_MISMATCH":
 		return CallProblem{Start: start, End: end, Code: code,
-			Message: "Assignment type mismatch: actual type is '" + a.String() + "', but '" + e.String() + "' was expected."}
+			Message: "Assignment type mismatch: actual type is '" + a.StringVar() + "', but '" + e.StringVar() + "' was expected."}
 	case "RETURN_TYPE_MISMATCH":
 		return CallProblem{Start: start, End: end, Code: code,
-			Message: "Return type mismatch: expected '" + e.String() + "', actual '" + a.String() + "'."}
+			Message: "Return type mismatch: expected '" + e.StringVar() + "', actual '" + a.StringVar() + "'."}
 	}
 	return CallProblem{Start: start, End: end, Code: code,
-		Message: "Initializer type mismatch: expected '" + e.String() + "', actual '" + a.String() + "'."}
+		Message: "Initializer type mismatch: expected '" + e.StringVar() + "', actual '" + a.StringVar() + "'."}
 }
 
 // typedArgChecks reports non-literal arguments of a call that certainly do not fit the

@@ -549,10 +549,15 @@ func (p *parser) parseTypeParams() []*Decl {
 		for p.cur().Kind == At {
 			p.parseAnnotation()
 		}
+		variance := ""
 		for p.isIdent() && (p.cur().Text == "in" || p.cur().Text == "out" || p.cur().Text == "reified") && p.peek(1).Kind == Ident {
+			if p.cur().Text != "reified" {
+				variance = p.cur().Text
+			}
 			p.next()
 		}
 		if p.at("in") { // `in` is a hard keyword
+			variance = "in"
 			p.next()
 		}
 		if !p.isIdent() {
@@ -562,6 +567,7 @@ func (p *parser) parseTypeParams() []*Decl {
 		nt := p.next()
 		d := newDecl(KindTypeParameter, p.src)
 		d.Name, d.NameStart, d.NameEnd, d.Start = unquote(nt.Text), nt.Start, nt.End, start
+		d.Variance = variance
 		if p.accept(":") {
 			d.Type = p.parseType()
 		}

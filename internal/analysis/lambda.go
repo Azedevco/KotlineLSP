@@ -716,6 +716,22 @@ func (r *Resolver) argsCompatible(f *File, cs callSite, d *kotlin.Decl, lamParam
 			continue
 		}
 		pt := ParseType(p.Type).MarkParams(isP)
+		if pt.Param {
+			// `<T : Bound>`: the argument must fit the bound
+			if pt.Qual != "" || len(pt.Args) > 0 {
+				continue
+			}
+			bound := Type{}
+			for _, tp := range d.TypeParams {
+				if tp.Name == pt.Name {
+					bound = ParseType(tp.Type).MarkParams(isP)
+				}
+			}
+			if bound.Param || bound.Star {
+				continue
+			}
+			pt = bound
+		}
 		if pt.Param || pt.Func != nil || pt.Name == "" || pt.Name == "Any" {
 			continue
 		}
