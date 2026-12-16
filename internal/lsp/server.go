@@ -41,7 +41,6 @@ type Server struct {
 	progress    bool        // client supports window/workDoneProgress
 	libRoot     string      // Gradle root whose libraries are loaded / loading
 	libsReady   bool        // library stubs are indexed
-	platform    bool        // a platform jar (android.jar) is on the classpath
 	reqID       int
 	docs        atomic.Pointer[kdoc.Store] // library documentation from -sources.jar
 }

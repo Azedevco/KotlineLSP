@@ -654,6 +654,16 @@ func (r *Resolver) UnresolvedName(f *File, j int) bool {
 			return false // introduced by an import (possibly under an alias)
 		}
 	}
+	if javaLangMapped[name] {
+		return false // java.lang classes Kotlin maps to its own types (Integer, Object, Character...): not in any stub
+	}
+	if !r.platformIndexed() {
+		// no JDK/platform jar: java.lang is invisible (files importing unindexed java.* are
+		// skipped altogether by ImportsResolved)
+		if javaLangAll[name] {
+			return false
+		}
+	}
 	if len(r.Lookup(f, t.Start, name)) > 0 {
 		return false
 	}
@@ -682,6 +692,36 @@ func (r *Resolver) ImportsResolved(f *File) bool {
 	}
 	return true
 }
+
+// javaLangMapped are java.lang classes Kotlin maps onto its own types; no stub declares them.
+var javaLangMapped = map[string]bool{"Object": true, "String": true, "CharSequence": true, "Comparable": true,
+	"Enum": true, "Number": true, "Throwable": true, "Integer": true, "Long": true, "Short": true, "Byte": true,
+	"Double": true, "Float": true, "Boolean": true, "Character": true, "Iterable": true, "Cloneable": true, "Void": true}
+
+// javaLangAll lists the public java.lang classes (implicitly imported on the JVM) for use when no
+// JDK is indexed.
+var javaLangAll = func() map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(`AbstractMethodError Appendable ArithmeticException ArrayIndexOutOfBoundsException
+		ArrayStoreException AssertionError AutoCloseable Boolean BootstrapMethodError Byte CharSequence Character Class
+		ClassCastException ClassCircularityError ClassFormatError ClassLoader ClassNotFoundException ClassValue
+		CloneNotSupportedException Cloneable Comparable Compiler Deprecated Double Enum EnumConstantNotPresentException
+		Error Exception ExceptionInInitializerError Float FunctionalInterface IllegalAccessError IllegalAccessException
+		IllegalArgumentException IllegalCallerException IllegalMonitorStateException IllegalStateException
+		IllegalThreadStateException IncompatibleClassChangeError IndexOutOfBoundsException InheritableThreadLocal
+		InstantiationError InstantiationException Integer InternalError InterruptedException Iterable LayerInstantiationException
+		LinkageError Long MatchException Math Module ModuleLayer NegativeArraySizeException NoClassDefFoundError
+		NoSuchFieldError NoSuchFieldException NoSuchMethodError NoSuchMethodException NullPointerException Number
+		NumberFormatException Object OutOfMemoryError Override Package Process ProcessBuilder ProcessHandle Readable Record
+		ReflectiveOperationException Runnable Runtime RuntimeException RuntimePermission SafeVarargs ScopedValue
+		SecurityException SecurityManager Short StackOverflowError StackTraceElement StackWalker StrictMath String
+		StringBuffer StringBuilder StringIndexOutOfBoundsException StringTemplate SuppressWarnings System Thread
+		ThreadDeath ThreadGroup ThreadLocal Throwable TypeNotPresentException UnknownError UnsatisfiedLinkError
+		UnsupportedClassVersionError UnsupportedOperationException VerifyError VirtualMachineError Void WrongThreadException`) {
+		m[w] = true
+	}
+	return m
+}()
 
 func (r *Resolver) importResolved(im kotlin.Import) bool {
 	path := im.Path

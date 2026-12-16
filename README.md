@@ -283,8 +283,10 @@ diagnostic is acceptable; a wrong one is a bug.
 
 ### Unqualified names (`foo`)
 
-Reported only when, in addition to the preconditions, the Android platform jar (`android.jar`) is
-indexed, i.e. for Android projects; plain JVM projects get no unqualified-name reports. And:
+Reported once the preconditions hold (the Kotlin stdlib is indexed). The platform is indexed too:
+`android.jar` for Android projects, and for plain JVM projects `java.base` of the installed JDK
+(from `$JAVA_HOME/jmods` or the JDK behind `java` on `PATH`). Without either, a built-in list of
+`java.lang` names is used and files importing unindexed `java.*`/`javax.*` are skipped. And:
 
 - the name is not declared **anywhere** the index knows: workspace sources, libraries, bundled
   builtins, names of `.java` files in the project, and names that `.proto` files generate

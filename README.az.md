@@ -279,8 +279,10 @@ məqbuldur; yanlış diaqnostika bagdır.
 
 ### Kvalifikasiyasız adlar (`foo`)
 
-İlkin şərtlərdən əlavə, yalnız Android platform jar-ı (`android.jar`) indekslənibsə, yəni Android
-layihələrində bildirilir; sadə JVM layihələrində kvalifikasiyasız ad bildirişi olmur. Və:
+İlkin şərtlər (Kotlin stdlib indekslənib) ödənildikdə bildirilir. Platforma da indekslənir: Android
+layihələri üçün `android.jar`, sadə JVM layihələri üçün quraşdırılmış JDK-nın `java.base` modulu
+(`$JAVA_HOME/jmods` və ya `PATH`-dakı `java`-nın JDK-sı). İkisi də yoxdursa, daxili `java.lang` ad
+siyahısı istifadə olunur və indekslənməmiş `java.*`/`javax.*` import edən fayllar buraxılır. Və:
 
 - ad indeksin tanıdığı **heç bir yerdə** elan olunmayıb: workspace mənbələri, kitabxanalar, daxili
   builtin-lər, layihədəki `.java` fayllarının adları və `.proto` fayllarından generasiya olunan adlar

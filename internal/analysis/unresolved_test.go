@@ -129,3 +129,24 @@ func TestProtoGeneratedNotFlagged(t *testing.T) {
 		t.Errorf("flagged %v, want [notGenerated]", got)
 	}
 }
+
+// Without a platform jar, java.lang names (including those Kotlin maps to its own types) are
+// not flagged, while a genuine typo still is.
+func TestUnresolvedNameNoPlatform(t *testing.T) {
+	check(t, `package p
+fun f(): Int {
+	val t = Thread.currentThread()
+	val s = StringBuilder()
+	val e: Exception = IllegalStateException("x")
+	return Integer.MAX_VALUE + Math.max(1, 2) + System.currentTimeMillis().toInt() + Character.MAX_RADIX
+}
+`)
+	check(t, `package p
+fun f() { printlnQz("x") }
+`, "printlnQz")
+	// a locally declared class shadows nothing and is found
+	check(t, `package p
+class Thread2
+fun f() = Thread2()
+`)
+}

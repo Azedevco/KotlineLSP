@@ -57,6 +57,7 @@ func (s *Server) startLibraries(dir string) {
 
 // loadClasspath generates/loads stubs for cp and indexes them (called off the main loop).
 func (s *Server) loadClasspath(cp *deps.Classpath, logf func(string, ...any)) {
+	cp.Jars = withPlatformJar(cp, logf)
 	stubs := library.Stubs(filepath.Join(deps.CacheDir(), "stubs"), cp.Jars, logf)
 	srcs := make([]analysis.LibSource, len(stubs))
 	for i, st := range stubs {
@@ -65,7 +66,6 @@ func (s *Server) loadClasspath(cp *deps.Classpath, logf func(string, ...any)) {
 	logf("indexing %d library packages", len(srcs))
 	s.ws.SetLibraries(srcs)
 	s.startDocs(cp.Jars, s.logger.Printf)
-	platform := cp.Android != ""
 	stdlib := false
 	for _, l := range cp.Libraries {
 		if strings.HasPrefix(l, "org.jetbrains.kotlin:kotlin-stdlib:") {
@@ -74,7 +74,6 @@ func (s *Server) loadClasspath(cp *deps.Classpath, logf func(string, ...any)) {
 	}
 	s.tasks <- func() {
 		s.libsReady = stdlib
-		s.platform = platform && stdlib
 		s.refreshOpenDiagnostics()
 	}
 }
@@ -115,7 +114,7 @@ func (s *Server) loadLibrariesSync(dir string, logf func(string, ...any)) {
 		logf("dependencies: %v", err)
 		return
 	}
-	stubs := library.Stubs(filepath.Join(deps.CacheDir(), "stubs"), cp.Jars, logf)
+	stubs := library.Stubs(filepath.Join(deps.CacheDir(), "stubs"), withPlatformJar(cp, logf), logf)
 	srcs := make([]analysis.LibSource, len(stubs))
 	for i, st := range stubs {
 		srcs[i] = analysis.LibSource{Path: st.Path, Source: st.Source}
@@ -126,5 +125,20 @@ func (s *Server) loadLibrariesSync(dir string, logf func(string, ...any)) {
 			s.libsReady = true
 		}
 	}
-	s.platform = s.libsReady && cp.Android != ""
+}
+
+// withPlatformJar returns the classpath jars plus, for non-Android projects, the installed JDK's
+// java.base (so java.lang / java.util / java.io ... are visible). Without a JDK the analysis falls
+// back to a built-in list of java.lang names and treats java.* imports as opaque.
+func withPlatformJar(cp *deps.Classpath, logf func(string, ...any)) []string {
+	jars := cp.Jars
+	if cp.Android != "" {
+		return jars
+	}
+	jdk, err := deps.JDKJar()
+	if err != nil {
+		logf("jdk: %v", err)
+		return jars
+	}
+	return append(append([]string(nil), jars...), jdk)
 }

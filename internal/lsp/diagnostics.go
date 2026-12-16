@@ -273,7 +273,7 @@ func (s *Server) localDiagnostics(f *analysis.File) []Diagnostic {
 }
 
 // unresolvedDiagnostics reports references that resolve to nothing. It needs the project's
-// libraries (and, for unqualified names, the platform jar) to be indexed, and is conservative:
+// libraries (the Kotlin stdlib at least) to be indexed, and is conservative:
 // anything the analysis cannot fully see is assumed to be fine.
 func (s *Server) unresolvedDiagnostics(f *analysis.File) []Diagnostic {
 	if !s.libsReady || strings.HasSuffix(f.URI, ".kts") || s.ws.IsLibrary(f) || s.ws.IsBuiltin(f) {
@@ -306,7 +306,7 @@ func (s *Server) unresolvedDiagnostics(f *analysis.File) []Diagnostic {
 		bad := false
 		if t.Kind == kotlin.Ident && analysis.IsQualified(code, j) {
 			bad = r.UnresolvedMember(f, j)
-		} else if s.platform {
+		} else {
 			bad = r.UnresolvedName(f, j)
 		}
 		if bad {
