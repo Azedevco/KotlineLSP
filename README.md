@@ -294,7 +294,8 @@ Reported once the preconditions hold (the Kotlin stdlib is indexed). The platfor
   `Companion`, `_`, `by`, `get`, `set`, ...)
 - it is not a generated-code name: `R`, `BuildConfig`, `Res`, `Manifest`, and names ending in
   `Binding`, `_Impl`, `_Factory`, `_MembersInjector`, `Directions`, `Args`, or starting with `Dagger`
-  or `Hilt_`
+  or `Hilt_` (a `Dagger...` name is reported when no such class can exist: every `@Component` is in
+  the workspace and none is declared in Java or through Anvil; see [Generated code](#generated-code))
 - it is not introduced by an import, including an alias import (`import a.B as C`)
 - it does not resolve through ordinary scope lookup (locals, parameters, members of enclosing
   classes, implicit `this`, known lambda receivers)
@@ -379,14 +380,55 @@ or a `for` variable. The initializer of a `val` must itself be certainly nullabl
 - the file's imports must resolve (same gate as above), and the libraries must be indexed because
   nullability of library functions comes from them
 
+### Generated code
+
+Code that annotation processors, compiler plugins and the Android build generate is reconstructed
+from its inputs, without running any generator, and injected into the index as synthetic
+declarations (never diagnosed, never shown as definitions):
+
+| Generator | Input | Modelled output |
+|---|---|---|
+| kotlinx.serialization | `@Serializable class X` | `X.serializer()`, `X.Companion` (also into an explicit companion; objects declare it directly) |
+| Parcelize | `@Parcelize class P` | `writeToParcel`, `describeContents`, static `P.CREATOR` |
+| Moshi | `@JsonClass(generateAdapter = true) class X` | `XJsonAdapter` (`Outer_InnerJsonAdapter` for nested classes) |
+| Room | `@Database` / `@Dao` | `AppDb_Impl : AppDb`, `FooDao_Impl : FooDao` |
+| Dagger | `@Component` | `DaggerX` with `builder()`, `create()`, `factory()` and an opaque `Builder` |
+| Hilt | `@HiltAndroidApp` / `@AndroidEntryPoint` | `Hilt_X`, inheriting `X`'s supertypes |
+| `R` | `res/**` of every source set (values XML, file names, `@+id/`), `R.txt` of the classpath's AARs | one `R` per module namespace |
+| `BuildConfig` | `namespace`, `buildConfigField(...)` calls in build scripts / build logic | one per module namespace |
+| View / data binding | `res/layout*/x.xml` with `viewBinding`/`dataBinding` enabled | `<ns>.databinding.XBinding` with `inflate`/`bind`/`root`, one property per view id (several spellings of the camel-cased id), data-binding `<variable>`s and `BR` |
+| Navigation Safe Args | `res/navigation/*.xml` with the safeargs plugin | `XDirections.actionY(...)`, `XArgs.fromBundle(...)` with one property per `<argument>` |
+| Compose Multiplatform resources | `composeResources/` | `Res.string.x`, `Res.drawable.x`, `Res.font.x`, ... in the `<pkg>.generated.resources` packages that the project imports |
+| protobuf (`java_multiple_files`) | `.proto` | the top-level message/enum classes (existence only) |
+
+A synthetic class is *exact* (unknown members of it are reported) only when the model is certain. It
+is *opaque* otherwise: it exists, so imports and references resolve, but nothing is reported about its
+members. A model is downgraded to opaque when the build scripts contain something the scan cannot
+see through: an external Gradle plugin that is not known to leave resources and build config alone
+(`google-services`, `oss-licenses`, `crashlytics`, ...; convention plugins in `build-logic`/`buildSrc` are
+followed and judged by what they apply), `apply from:`, custom `res.srcDirs`, `resValue`/`buildConfigField`
+with computed names, product flavors (for `BuildConfig`), two modules sharing a namespace, or a
+transitive `R` without the `R.txt` of every library. Module awareness: with a non-transitive `R`
+(`android.nonTransitiveRClass=true`, or AGP 8+ by default) a module's `R` holds only its own resources;
+with a transitive one it holds those of its `project(...)` dependencies and libraries. A name written
+in a scope the model does not cover (`import androidx.appcompat.R`, an alias import, a package other
+than the module's namespace) is never judged. Hand-written or on-disk generated classes of the same
+qualified name win over the model. Files under `build/generated/` are indexed (all variants) but not
+diagnosed.
+
+Set `KLS_DEBUG_GATE=1` to log, on stderr, every file the imports gate skips and the imports that did not
+resolve.
+
 ### Known limitations
 
-- **Generated code that is not on disk**: KSP, kapt, Dagger/Hilt, Room, data binding/view binding,
-  navigation Safe Args, `R`/`BuildConfig`, Compose resources, protobuf. The checker treats
-  well-known generated name patterns as "might exist", loads `build/generated/**` if present, indexes
-  names declared in `.java` files, and derives names from `.proto` files, but anything else that a
-  code generator would produce is invisible. If a file imports such a thing, the file is skipped by the
-  imports gate; if it only *uses* such a name unimported, it may be reported.
+- **Generated code that is neither on disk nor modelled above**: KSP/kapt processors other than the
+  ones listed (Glide, AutoValue, ...), `*_Factory`/`*_MembersInjector`/Hilt module classes and other
+  generated names that depend on processor internals. The checker treats well-known generated name
+  patterns as "might exist" (`R`, `BuildConfig`, `*Binding`, `*_Impl`, `*_Factory`, `*Directions`,
+  `*Args`, `Hilt_*`, `Dagger*` unless every component is visible), loads `build/generated/**` if
+  present, and indexes names and packages declared in `.java` files. If a file imports something
+  that is generated but not modelled, the file may still be skipped by the imports gate; if it only
+  *uses* such a name unimported, it may be reported.
 - **Missing libraries**: dependencies the `deps` resolver cannot find (private repositories with
   credentials, Gradle plugins or convention plugins that add dependencies, dependencies declared in
   ways it does not parse such as computed coordinates, `project(...)` dependencies' external

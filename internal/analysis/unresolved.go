@@ -548,8 +548,11 @@ func (r *Resolver) UnresolvedMember(f *File, j int) bool {
 			break
 		}
 	}
+	if flagged, handled := r.genObjectChain(f, j); handled {
+		return flagged
+	}
 	ref, ok := r.certain(f, j-2, 0)
-	if !ok || generatedName(name) {
+	if !ok || generatedName(name) || r.genChainOpaque(f, j-2, ref.Name) {
 		return false
 	}
 	types, static := []string{ref.Name}, ref.Static != nil
@@ -567,7 +570,7 @@ func (r *Resolver) UnresolvedMember(f *File, j int) bool {
 		}
 	}
 	for ti, tn := range types {
-		if generatedName(tn) {
+		if r.genOpaque(f, tn) {
 			return false
 		}
 		cands, ok := r.classCandidates(tn)
@@ -625,7 +628,7 @@ func (r *Resolver) UnresolvedName(f *File, j int) bool {
 		return false
 	}
 	name := strings.Trim(strings.TrimLeft(t.Text, "$"), "`")
-	if name == "" || softNames[name] || generatedName(name) || r.idx.hasName(name) {
+	if name == "" || softNames[name] || generatedName(name) && !r.genNameExact(name) || r.idx.hasName(name) {
 		return false
 	}
 	if t.Kind == kotlin.Ident {
@@ -744,7 +747,7 @@ func (r *Resolver) importResolved(im kotlin.Import) bool {
 	if generatedName(name) {
 		return true
 	}
-	if len(r.idx.topLevelOf(pkg, name)) > 0 {
+	if len(r.idx.topLevelOf(pkg, name)) > 0 || r.W.hasJavaQN(path) {
 		return true
 	}
 	for _, t := range r.idx.typesOf(name) {
@@ -755,7 +758,7 @@ func (r *Resolver) importResolved(im kotlin.Import) bool {
 	// member of a class or object: a.b.Outer.member / a.b.Enum.ENTRY
 	outer := pkg[strings.LastIndexByte(pkg, '.')+1:]
 	for _, t := range r.idx.typesOf(outer) {
-		if r.QualifiedName(t) == pkg && r.idx.hasName(name) {
+		if r.QualifiedName(t) == pkg && (r.idx.hasName(name) || r.W.IsGenerated(t.File)) {
 			return true
 		}
 	}
