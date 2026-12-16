@@ -628,6 +628,9 @@ func (r *Resolver) callChecks(f *File, limited bool) []CallProblem {
 			noCheckNames[name] || kotlin.Modifiers[name] || softNames[name] || unresolvedImports[name] || f.DeclAtName(t.Start) != nil {
 			continue
 		}
+		if !IsQualified(code, j) && r.UnresolvedName(f, j) {
+			continue // reported as an unresolved reference instead
+		}
 		if ps := r.checkCall(f, code, j, name, wsCI, libCI); len(ps) > 0 {
 			// a lambda receiver we cannot see may supply members of that name
 			if !IsQualified(code, j) && r.inReceiverLambda(f, j) {
