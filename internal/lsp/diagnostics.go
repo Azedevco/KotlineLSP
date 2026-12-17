@@ -360,7 +360,11 @@ func (s *Server) callDiagnostics(f *analysis.File) []Diagnostic {
 		checks = r.CallChecks
 	}
 	for _, p := range checks(f) {
-		out = append(out, Diagnostic{Range: f.Doc.Range(p.Start, p.End), Severity: SevError, Source: "kotlin", Code: p.Code, Message: p.Message})
+		d := Diagnostic{Range: f.Doc.Range(p.Start, p.End), Severity: SevError, Source: "kotlin", Code: p.Code, Message: p.Message}
+		if len(p.Data) > 0 {
+			d.Data = p.Data
+		}
+		out = append(out, d)
 	}
 	return out
 }
