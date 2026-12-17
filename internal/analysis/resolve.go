@@ -147,6 +147,7 @@ type Resolver struct {
 	bodies  map[*kotlin.Decl]*bodyMemo // memo of certainBodyRef
 	synth   map[synKey]*kotlin.Decl    // memo of syntheticMembers
 	tmOrig  map[string]tmClass         // memo of classOrigin
+	selfSup map[*kotlin.Decl][]Target  // memo of selfNamedSupers
 	// wantAlts asks certainNameSite to leave the per-declaration results of a call whose
 	// overloads disagree on the result type in alts (see UnresolvedMember).
 	wantAlts   bool
@@ -303,7 +304,19 @@ func (r *Resolver) Members(t Target) []Target {
 			walk(Target{t.Decl.Parent, t.File}, depth+1)
 		}
 		for _, s := range supers {
-			for _, st := range r.LookupType(t.File, BaseType(s)) {
+			sts := r.LookupType(t.File, BaseType(s))
+			for _, st := range sts {
+				if seen[st.Decl] && st.Decl != t.Decl {
+					continue
+				}
+				if st.Decl == t.Decl && r.W.IsLibrary(t.File) {
+					// `androidx.activity.ComponentActivity : androidx.core.app.ComponentActivity`: the simple
+					// name resolves back to the class itself; the supertype is another class of that name
+					sts = r.selfNamedSupers(t.Decl, BaseType(s))
+					break
+				}
+			}
+			for _, st := range sts {
 				if IsClassLike(st.Decl) {
 					walk(st, depth+1)
 				}
@@ -320,6 +333,28 @@ func (r *Resolver) Members(t Target) []Target {
 			}
 		}
 	}
+	return out
+}
+
+// selfNamedSupers returns the classes named name other than d (a supertype of d that shares d's
+// simple name), cached per class.
+func (r *Resolver) selfNamedSupers(d *kotlin.Decl, name string) []Target {
+	if v, ok := r.selfSup[d]; ok {
+		return v
+	}
+	var out []Target
+	for _, o := range r.idx.typesOf(name) {
+		if IsClassLike(o.Decl) && o.Decl != d {
+			out = append(out, o)
+		}
+	}
+	if len(out) > 4 {
+		out = nil
+	}
+	if r.selfSup == nil {
+		r.selfSup = map[*kotlin.Decl][]Target{}
+	}
+	r.selfSup[d] = out
 	return out
 }
 

@@ -49,6 +49,7 @@ func (s *Server) diagnostics(f *analysis.File) []Diagnostic {
 	out = append(out, s.unsafeCallDiagnostics(f)...)
 	out = append(out, s.optInDiagnostics(f)...)
 	out = append(out, s.delegateDiagnostics(f)...)
+	out = append(out, s.whenClassDiagnostics(f)...)
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i].Range.Start, out[j].Range.Start
 		if a.Line != b.Line {
@@ -398,6 +399,19 @@ func (s *Server) delegateDiagnostics(f *analysis.File) []Diagnostic {
 	for _, p := range s.ws.NewResolver().DelegateChecks(f) {
 		out = append(out, Diagnostic{Range: f.Doc.Range(p.Start, p.End), Severity: SevError, Source: "kotlin", Code: p.Code, Message: p.Message,
 			Data: map[string]string{"delegateFunc": p.Func, "delegateImports": strings.Join(p.Imports, ",")}})
+	}
+	return out
+}
+
+// whenClassDiagnostics reports when-branch conditions that name a class where `is Class` is meant.
+func (s *Server) whenClassDiagnostics(f *analysis.File) []Diagnostic {
+	if !s.libsReady || strings.HasSuffix(f.URI, ".kts") || s.ws.IsLibrary(f) || s.ws.IsBuiltin(f) {
+		return nil
+	}
+	var out []Diagnostic
+	for _, p := range s.ws.NewResolver().WhenClassChecks(f) {
+		out = append(out, Diagnostic{Range: f.Doc.Range(p.Start, p.End), Severity: SevError, Source: "kotlin", Code: p.Code, Message: p.Message,
+			Data: map[string]string{"className": p.Name}})
 	}
 	return out
 }

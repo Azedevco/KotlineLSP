@@ -413,7 +413,7 @@ func (r *Resolver) certainNameSite(f *File, j int, depth int, call bool, site *c
 			recv = Type{Name: recvStatic.Decl.Name}
 		}
 		if code[j-1].Text == "?." {
-			recvNullable = recv.Nullable
+			recvNullable = true // `a?.b` is nullable whatever `a` is (even a platform or non-null type)
 			recv = recv.NonNull()
 		}
 	}
@@ -851,11 +851,23 @@ func (r *Resolver) UnresolvedName(f *File, j int) bool {
 		return false
 	}
 	name := strings.Trim(strings.TrimLeft(t.Text, "$"), "`")
-	if name == "" || softNames[name] || generatedName(name) && !r.genNameExact(name) || r.idx.hasInnerName(name) {
+	if name == "" || softNames[name] || generatedName(name) && !r.genNameExact(name) {
 		return false
 	}
-	if r.idx.hasName(name) && !r.topLevelOnlyElsewhere(f, name) {
-		return false
+	// `name = value` starting a statement: a member or parameter of that name elsewhere says nothing
+	// (Lookup models the scopes); only top-level declarations are judged by name alone
+	assign := t.Kind == kotlin.Ident && r.assignStatement(f, j)
+	if assign {
+		if len(r.idx.byNameAll(name)) > 0 && !r.topLevelOnlyElsewhere(f, name) {
+			return false
+		}
+	} else {
+		if r.idx.hasInnerName(name) {
+			return false
+		}
+		if r.idx.hasName(name) && !r.topLevelOnlyElsewhere(f, name) {
+			return false
+		}
 	}
 	if t.Kind == kotlin.Ident {
 		if f.DeclAtName(t.Start) != nil || IsQualified(code, j) {
@@ -901,6 +913,155 @@ func (r *Resolver) UnresolvedName(f *File, j int) bool {
 	}
 	return true
 }
+
+// assignStatement reports whether code token j is the target of an assignment (`x = v`, `x += v`)
+// that starts a statement inside a block body, and nothing about the enclosing scopes is
+// uncertain (every enclosing class is fully known, no star import of an object or class).
+func (r *Resolver) assignStatement(f *File, j int) bool {
+	code := f.Code()
+	if j == 0 || j+1 >= len(code) || code[j+1].Kind != kotlin.Op || !assignOps[code[j+1].Text] {
+		return false
+	}
+	p := code[j-1]
+	stmt := p.Kind == kotlin.LBrace || p.Kind == kotlin.RBrace || p.Kind == kotlin.Op && (p.Text == ";" || p.Text == "->")
+	if !stmt {
+		stmt = f.Doc.Position(p.End).Line < f.Doc.Position(code[j].Start).Line &&
+			(p.Kind == kotlin.Ident || p.Kind == kotlin.RParen || p.Kind == kotlin.RBracket || p.Kind == kotlin.IntLit ||
+				p.Kind == kotlin.FloatLit || p.Kind == kotlin.StringEnd || p.Kind == kotlin.CharLit || p.Kind == kotlin.RBrace)
+	}
+	if !stmt {
+		return false
+	}
+	// the innermost unmatched opener must be a `{` (not call parentheses: named arguments)
+	depth := 0
+	open := -1
+	for k := j - 1; k >= 0 && open < 0; k-- {
+		switch code[k].Kind {
+		case kotlin.RParen, kotlin.RBracket, kotlin.RBrace, kotlin.TemplateEnd:
+			depth++
+		case kotlin.LParen, kotlin.LBracket, kotlin.LBrace, kotlin.TemplateStart:
+			if depth == 0 {
+				open = k
+			} else {
+				depth--
+			}
+		}
+	}
+	if open < 0 || code[open].Kind != kotlin.LBrace {
+		return false
+	}
+	chain := Enclosing(f, code[j].Start)
+	if len(chain) == 0 {
+		return false
+	}
+	// the name, and the Java accessors that make it a synthetic property
+	name := strings.Trim(code[j].Text, "`")
+	names := memberNames{name: name}
+	if name[0] >= 'a' && name[0] <= 'z' {
+		names.getter = "get" + strings.ToUpper(name[:1]) + name[1:] // a Java `getX()` makes the synthetic property x
+	}
+	for _, d := range chain {
+		if d.Name == "<script>" {
+			return false
+		}
+		if d.Receiver != "" {
+			// an extension: members of its receiver are in scope, which must be fully known
+			cs := r.scopedClasses(f, BaseType(d.Receiver))
+			if len(cs) == 0 || strings.Contains(d.Receiver, ".") && len(cs) > 1 {
+				return false
+			}
+			for _, c := range cs {
+				if !r.completeScoped(c, 0, map[*kotlin.Decl]bool{}) || r.scopedHasMember(c, names, 0, map[*kotlin.Decl]bool{}) {
+					return false
+				}
+			}
+		}
+		if IsClassLike(d) {
+			if d.BodyStart == code[open].Start {
+				return false // class body: a property declaration or syntax error, not an assignment
+			}
+			c := Target{d, f}
+			if !r.completeScoped(c, 0, map[*kotlin.Decl]bool{}) || r.scopedHasMember(c, names, 0, map[*kotlin.Decl]bool{}) {
+				return false
+			}
+		}
+	}
+	for _, im := range f.AST.Imports {
+		if im.Star && !r.idx.hasPackage(im.Path) {
+			return false // members of an object / statics of a class
+		}
+	}
+	return true
+}
+
+// scopedHasMember reports whether the class t, one of its supertypes (resolved the way the
+// declaring file sees them) or a companion object of those declares a member in names; also
+// true when a supertype is unknown.
+func (r *Resolver) scopedHasMember(t Target, names memberNames, depth int, seen map[*kotlin.Decl]bool) bool {
+	if depth > maxDepth {
+		return true
+	}
+	if seen[t.Decl] {
+		return true
+	}
+	seen[t.Decl] = true
+	defer delete(seen, t.Decl)
+	for _, c := range t.Decl.Children {
+		if names.match(c) {
+			return true
+		}
+		if c.Kind == kotlin.KindObject && c.HasModifier("companion") {
+			for _, m := range c.Children {
+				if names.match(m) {
+					return true
+				}
+			}
+		}
+	}
+	for _, p := range t.Decl.Params {
+		if p.Kind == kotlin.KindProperty && names.match(p) {
+			return true
+		}
+	}
+	for _, s := range t.Decl.Supertypes {
+		name := BaseType(s)
+		if name == "Any" {
+			continue
+		}
+		cands := r.scopedClasses(t.File, name)
+		for _, c := range cands {
+			if seen[c.Decl] {
+				// a supertype resolving back to a class on the path (`ComponentActivity : ComponentActivity`
+				// of another package): every class of that name is a possible supertype
+				cands = nil
+				for _, o := range r.idx.typesOf(name) {
+					if IsClassLike(o.Decl) && !seen[o.Decl] {
+						cands = append(cands, o)
+					}
+				}
+				break
+			}
+		}
+		if len(cands) == 0 {
+			return true
+		}
+		for _, c := range cands {
+			if r.scopedHasMember(c, names, depth+1, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// memberNames is what a member must be called to be the target of an assignment to name.
+type memberNames struct{ name, getter string }
+
+func (n memberNames) match(d *kotlin.Decl) bool {
+	return d.Name == n.name || n.getter != "" && d.Name == n.getter && d.Kind == kotlin.KindFunction && len(d.Params) == 0
+}
+
+var assignOps = map[string]bool{"=": true, "+=": true, "-=": true, "*=": true, "/=": true, "%=": true}
 
 // topLevelOnlyElsewhere reports whether every declaration of name is a top-level declaration
 // in a known package that f neither is in nor imports: Kotlin cannot see it unqualified.

@@ -640,6 +640,12 @@ func (r *Resolver) callChecks(f *File, limited bool) []CallProblem {
 		if !IsQualified(code, j) && r.UnresolvedName(f, j) {
 			continue // reported as an unresolved reference instead
 		}
+		if !limited && !IsQualified(code, j) {
+			if p, ok := r.invokeNonFunction(f, j, wsCI, libCI); ok {
+				out = append(out, p)
+				continue
+			}
+		}
 		if ps := r.checkCall(f, code, j, name, wsCI, libCI); len(ps) > 0 {
 			// a lambda receiver we cannot see may supply members of that name
 			if !IsQualified(code, j) && r.inReceiverLambda(f, j) {
@@ -651,6 +657,7 @@ func (r *Resolver) callChecks(f *File, limited bool) []CallProblem {
 	out = append(out, r.initializerChecks(f, limited)...)
 	if !limited {
 		out = append(out, r.typeMismatchChecks(f)...)
+		out = append(out, r.funcValueChecks(f)...)
 	}
 	return out
 }
@@ -776,7 +783,8 @@ func (r *Resolver) checkCall(f *File, code []kotlin.Token, j int, name string, w
 		}
 	}
 	if anyOK {
-		return append(r.literalArgChecks(f, cands, results, args), r.typedArgChecks(f, cands, results, args)...)
+		out := append(r.literalArgChecks(f, cands, results, args), r.typedArgChecks(f, cands, results, args)...)
+		return append(out, r.lambdaArgChecks(f, cands, results, args, lambda)...)
 	}
 	for _, res := range results {
 		if res.kind == pkOther {

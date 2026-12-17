@@ -197,3 +197,112 @@ func TestMissingArgumentComma(t *testing.T) {
 		}
 	}
 }
+
+func colonCount(src string) []Error {
+	var out []Error
+	for _, e := range Parse(src, false).Errors {
+		if e.Code == CodeNamedArgColon {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestNamedArgColonPositive(t *testing.T) {
+	for _, body := range []string{
+		`ReaderScreen(openedText, innerPadding: innerPadding)`,
+		`foo(a: 1)`,
+		`foo(a = 1, b: 2)`,
+		"foo(\n    a = 1,\n    b: 2,\n)",
+		`val x = foo(bar(a, b: c))`,
+		`Text(text = "a", modifier: Modifier)`,
+		`foo(a, { it }, b: 2)`,
+		`obj.method(x: 1)`,
+		`foo(a: 1, b: 2)`,
+	} {
+		src := "fun f() {\n    " + body + "\n}\n"
+		es := colonCount(src)
+		if len(es) == 0 {
+			t.Errorf("expected error: %s", body)
+			continue
+		}
+		for _, e := range es {
+			if src[e.Start:e.End] != ":" {
+				t.Errorf("%s: span %q", body, src[e.Start:e.End])
+			}
+		}
+	}
+	src := "fun f() {\n    ReaderScreen(openedText, innerPadding: innerPadding)\n}\n"
+	if es := colonCount(src); len(es) != 1 || es[0].Msg != "Syntax error: use '=' for named arguments, not ':'" ||
+		src[es[0].Start-12:es[0].Start] != "innerPadding" {
+		t.Errorf("got %+v", es)
+	}
+	if es := colonCount("fun f() { foo(a: 1, b: 2) }"); len(es) != 2 {
+		t.Errorf("two: %+v", es)
+	}
+}
+
+func TestNamedArgColonNegative(t *testing.T) {
+	for _, src := range []string{
+		"fun f(a: Int, b: String) {}",
+		"fun g(cb: (x: Int) -> Unit) {}",
+		"fun g(cb: (a: Int, b: Int) -> Unit) {}",
+		"fun g(cb: ((x: Int) -> Unit)?) {}",
+		"val f: (x: Int) -> Unit = {}",
+		"val f: (a: Int, b: Int) -> Unit = { _, _ -> }",
+		"val f: ((a: Int) -> Unit)? = null",
+		"val f: suspend (a: Int) -> Unit = {}",
+		"val f: Int.(a: Int) -> Unit = {}",
+		"fun f() { val g = x as (a: Int) -> Unit }",
+		"fun f() { val g = foo<(a: Int) -> Unit>() }",
+		"fun f() { val g = listOf<(a: Int, b: Int) -> Unit>() }",
+		"typealias F = (x: Int) -> Unit",
+		"fun f(): (x: Int) -> Unit = {}",
+		"class A(val a: Int, var b: String)",
+		"class A(a: Int) : B(a)",
+		"fun f() { val (a: Int, b: String) = p }",
+		"fun f() { for ((a: Int, b: String) in xs) {} }",
+		"fun f() { foo { (a: Int, b: Int) -> a } }",
+		"fun f() { foo { x, (a: Int, b: Int) -> a } }",
+		"fun f() { try { } catch (e: Exception) { } }",
+		"fun f() { if (a is B) {} }",
+		"fun f() { foo(fun(a: Int): Int = a) }",
+		"fun f() { foo(fun(a: Int, b: Int) {}) }",
+		"fun f() { foo(object : Runnable { override fun run() {} }) }",
+		"fun f() { foo(1, object : Runnable { override fun run() {} }) }",
+		"fun f() { foo(x ?: y) }",
+		"fun f() { foo(a, x ?: y) }",
+		"fun f() { foo(a, b::c) }",
+		"fun f() { foo(a, b) { c: Int -> c } }",
+		"fun f() { foo(a, { c: Int -> c }) }",
+		"fun f() { foo(a, if (x) 1 else 2) }",
+		"fun f() { foo(label@ a) }",
+		"fun f() { when (x) { 1 -> foo(a) } }",
+		"@Ann(a = 1) fun f() {}",
+		"@Suppress(\"x\") val a = 1",
+		"context(a: A) fun f() {}",
+		"fun f() { foo(\"${a}: ${b}\") }",
+		"fun f() { foo(a, \"b: c\") }",
+		"fun f() { foo(a, 'c') }",
+		"interface I { fun m(a: Int, cb: (b: Int) -> Unit) }",
+		"class C { constructor(a: Int, b: Int) : this(a) }",
+		"fun f() { val x = foo(a)\n  y: Int }",
+		"fun f() { foo(a = 1, b = 2) }",
+		"fun f() { outer@ for (i in xs) { foo(i) } }",
+		"enum class E(val a: Int) { A(1), B(2) }",
+		"val x = foo(a)  // b: c\n",
+		"fun f() { foo(a, b /* c: d */) }",
+		"fun f(vararg a: Int, b: Int) {}",
+		"fun <T : Any> f(a: T) {}",
+		"fun f() { val m = mapOf(a to b) }",
+		"fun f() { val g: (Int) -> Unit = { x: Int -> } }",
+		"fun f() { foo(bar(\n  a, \n  b = c)) }",
+		"fun <T : Any, R: Any>\n        A<T, R>.multiple(number: Int): B<T, R> = x",
+		"fun <T> List<T>\n    .name(a: Int, b: Int) {}",
+		"fun f() { val s = (a: Int, b) }", // not a call argument list shape we know: the paren has no callee
+	} {
+		if es := colonCount(src); len(es) != 0 {
+			t.Errorf("unexpected error in %q: %+v", src, es)
+		}
+	}
+}
