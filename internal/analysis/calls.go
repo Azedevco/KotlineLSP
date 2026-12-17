@@ -651,6 +651,7 @@ func (r *Resolver) callChecks(f *File, limited bool) []CallProblem {
 	out = append(out, r.initializerChecks(f, limited)...)
 	if !limited {
 		out = append(out, r.typeMismatchChecks(f)...)
+		out = append(out, r.funcValueChecks(f)...)
 	}
 	return out
 }
