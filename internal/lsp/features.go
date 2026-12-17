@@ -113,6 +113,9 @@ func signatureOf(r *analysis.Resolver, t analysis.Target) string {
 	d := t.Decl
 	sig := d.Signature()
 	if d.Kind == kotlin.KindLambdaParam && d.Implicit {
+		if typ := r.LambdaParamTypeString(t); typ != "" {
+			return "it: " + typ
+		}
 		return "it"
 	}
 	if sig == "" || d.SigEnd == 0 && d.Kind != kotlin.KindLambdaParam {
@@ -130,7 +133,11 @@ func signatureOf(r *analysis.Resolver, t analysis.Target) string {
 	switch d.Kind {
 	case kotlin.KindLocalVariable, kotlin.KindProperty, kotlin.KindLambdaParam:
 		if d.Type == "" {
-			if typ := r.TypeOf(t); typ != "" {
+			if d.Kind == kotlin.KindLambdaParam {
+				if typ := r.LambdaParamTypeString(t); typ != "" {
+					sig += ": " + typ
+				}
+			} else if typ := r.TypeOf(t); typ != "" {
 				sig += ": " + typ
 			}
 		}

@@ -1070,6 +1070,20 @@ func (r *Resolver) lambdaParamType(f *File, d *kotlin.Decl) Type {
 	return Type{}
 }
 
+// LambdaParamTypeString renders the type of a lambda parameter inferred from the callee's
+// function type ("" when it is not certain), for hover.
+func (r *Resolver) LambdaParamTypeString(t Target) string {
+	d := t.Decl
+	if d.Kind != kotlin.KindLambdaParam || t.File == nil {
+		return ""
+	}
+	ty := r.lambdaParamType(t.File, d)
+	if !ty.Known() || !ty.Fully() {
+		return ""
+	}
+	return ty.String()
+}
+
 // component returns the type of the n-th destructured component of t (Map.Entry, Pair, Triple).
 func (r *Resolver) component(t Type, n int) Type {
 	switch t.Name {
