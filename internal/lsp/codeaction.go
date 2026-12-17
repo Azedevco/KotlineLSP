@@ -47,6 +47,8 @@ func (s *Server) codeAction(p CodeActionParams) []CodeAction {
 			}
 		case "OPT_IN_USAGE_ERROR", "OPT_IN_USAGE":
 			out = append(out, s.optInActions(f, d)...)
+		case "DELEGATE_SPECIAL_FUNCTION_MISSING":
+			out = append(out, s.delegateActions(f, d, p.Context.Diagnostics)...)
 		case "UNUSED_VARIABLE":
 			start := f.Doc.Offset(d.Range.Start)
 			name := f.Doc.Text[start:f.Doc.Offset(d.Range.End)]
@@ -355,4 +357,68 @@ func optInFileEdit(f *analysis.File, arg string) (TextEdit, bool) {
 	pos := headerEnd
 	p := f.Doc.Position(pos)
 	return TextEdit{Range: Range{Start: p, End: p}, NewText: "@file:OptIn(" + arg + ")\n"}, true
+}
+
+func diagData(d Diagnostic, key string) string {
+	switch m := d.Data.(type) {
+	case map[string]any:
+		v, _ := m[key].(string)
+		return v
+	case map[string]string:
+		return m[key]
+	}
+	return ""
+}
+
+// delegateActions offers to import the getValue/setValue extension a delegated property lacks, and
+// (when both are missing) one action importing both.
+func (s *Server) delegateActions(f *analysis.File, d Diagnostic, all []Diagnostic) []CodeAction {
+	single := func(edits ...TextEdit) *WorkspaceEdit {
+		return &WorkspaceEdit{Changes: map[string][]TextEdit{f.URI: edits}}
+	}
+	have := map[string]bool{}
+	for _, im := range f.AST.Imports {
+		if im.Alias == "" && !im.Star {
+			have[im.Path] = true
+		}
+	}
+	var out []CodeAction
+	var group []Diagnostic
+	for _, x := range all {
+		if x.Code == d.Code && x.Range == d.Range {
+			group = append(group, x)
+		}
+	}
+	for _, imp := range strings.Split(diagData(d, "delegateImports"), ",") {
+		if imp == "" || have[imp] {
+			continue
+		}
+		out = append(out, CodeAction{Title: "Import '" + imp + "'", Kind: "quickfix", IsPreferred: true,
+			Diagnostics: []Diagnostic{d}, Edit: single(importEdit(f, imp))})
+	}
+	// the first diagnostic of the range offers the combined action
+	if len(group) > 1 && group[0].Message == d.Message {
+		var qns []string
+		seen := map[string]bool{}
+		for _, x := range group {
+			first := strings.Split(diagData(x, "delegateImports"), ",")[0]
+			if first != "" && !have[first] && !seen[first] {
+				seen[first] = true
+				qns = append(qns, first)
+			}
+		}
+		if len(qns) > 1 {
+			var edits []TextEdit
+			for i := len(qns) - 1; i >= 0; i-- { // same-place insertions come out reversed
+				edits = append(edits, importEdit(f, qns[i]))
+			}
+			quoted := make([]string, len(qns))
+			for i, q := range qns {
+				quoted[i] = "'" + q + "'"
+			}
+			out = append(out, CodeAction{Title: "Import " + strings.Join(quoted, " and "), Kind: "quickfix",
+				Diagnostics: group, Edit: single(mergeEdits(f, edits)...)})
+		}
+	}
+	return out
 }
