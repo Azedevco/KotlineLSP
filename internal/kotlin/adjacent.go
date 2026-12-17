@@ -6,6 +6,9 @@ const CodeAdjacentOperands = "SYNTAX_ADJACENT_OPERANDS"
 // CodeMissingComma is the diagnostic code for two arguments without a comma between them.
 const CodeMissingComma = "SYNTAX_MISSING_COMMA"
 
+// CodeNamedArgColon is the diagnostic code for `name: value` where a call argument needs `name = value`.
+const CodeNamedArgColon = "SYNTAX_NAMED_ARG_COLON"
+
 // endsArg reports whether t can end an argument expression.
 func endsArg(t ptok) bool {
 	switch t.Kind {
@@ -119,6 +122,14 @@ func checkAdjacentOperands(toks []ptok, f *File) {
 			}
 		}
 
+		// `f(a, name: value)`: named arguments use '=' (function types `(x: Int) -> R` are not calls)
+		if i >= 2 && t.Kind == Op && t.Text == ":" && prev.Kind == Ident && !inSkip() && !hdr && len(stack) > 0 &&
+			stack[len(stack)-1].kind == LParen && !stack[len(stack)-1].skip &&
+			(toks[i-2].Kind == LParen || (toks[i-2].Kind == Op && toks[i-2].Text == ",")) && isCallParen(toks, i) {
+			f.Errors = append(f.Errors, Error{Start: t.Start, End: t.End, Code: CodeNamedArgColon,
+				Msg: "Syntax error: use '=' for named arguments, not ':'"})
+		}
+
 		// a stray comma directly in a statement block: `Foo(a),` inside a lambda or body
 		if t.Kind == Op && t.Text == "," && !hdr && !inSkip() && len(stack) > 0 && stack[len(stack)-1].kind == LBrace &&
 			!stack[len(stack)-1].class && (prev.Kind == RParen || prev.Kind == RBracket || prev.Kind == RBrace || isLiteralEnd(prev.Kind)) &&
@@ -197,6 +208,77 @@ func arrowAhead(toks []ptok, i int) bool {
 			if depth == 0 && t.Text == "->" {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// isCallParen reports whether the argument list around toks[i] is that of a call: not a function
+// type `(x: Int) -> R` or lambda destructuring (its `)` is followed by `->`), not a destructuring
+// declaration `val (a: Int, b) = ...`, not `context(a: A)`.
+func isCallParen(toks []ptok, i int) bool {
+	depth, open := 0, -1
+	for j := i - 1; j >= 0; j-- {
+		switch toks[j].Kind {
+		case RParen, RBracket, RBrace, TemplateEnd:
+			depth++
+		case LParen, LBracket, LBrace, TemplateStart:
+			if depth == 0 {
+				open = j
+				j = -1
+			} else {
+				depth--
+			}
+		}
+	}
+	if open < 0 || toks[open].Kind != LParen {
+		return false
+	}
+	if open == 0 {
+		return false
+	}
+	{
+		pr := toks[open-1]
+		// the callee: `f(`, `f<T>(`, `a.b(`, `f()(`, `x[0](`, `this(`, `super(`
+		if !(pr.Kind == Ident || pr.Kind == RParen || pr.Kind == RBracket || pr.Kind == Op && pr.Text == ">" ||
+			pr.Kind == Keyword && (pr.Text == "this" || pr.Text == "super")) {
+			return false
+		}
+		if pr.Kind == Keyword && (pr.Text == "val" || pr.Text == "var" || pr.Text == "fun") || pr.Kind == Ident && pr.Text == "context" {
+			return false
+		}
+	}
+	// a declaration header whose generic list or receiver spans lines: `fun <T> A<T>.name(x: Int)`
+	for j := open - 1; j >= 0 && j >= open-80; j-- {
+		b := toks[j]
+		if b.Kind == LBrace || b.Kind == RBrace || b.Kind == Op && (b.Text == "=" || b.Text == ";") {
+			break
+		}
+		if b.Kind == Keyword && b.Text == "fun" {
+			return false
+		}
+	}
+	depth = 0
+	for j := open; j < len(toks); j++ {
+		switch toks[j].Kind {
+		case LParen, LBracket, LBrace, TemplateStart:
+			depth++
+		case RParen, RBracket, RBrace, TemplateEnd:
+			depth--
+			if depth == 0 {
+				if toks[j].Kind != RParen {
+					return false
+				}
+				if j+1 < len(toks) {
+					n := toks[j+1]
+					if n.Kind == Op && n.Text == "->" || n.Kind == Op && n.Text == "?" && j+2 < len(toks) && toks[j+2].Text == "->" {
+						return false
+					}
+				}
+				return true
+			}
+		case EOF:
+			return false
 		}
 	}
 	return false

@@ -51,6 +51,21 @@ func (s *Server) codeAction(p CodeActionParams) []CodeAction {
 			out = append(out, s.delegateActions(f, d, p.Context.Diagnostics)...)
 		case "NAMED_PARAMETER_NOT_FOUND", "NAMED_ARGUMENTS_NOT_ALLOWED":
 			out = append(out, wrongImportActions(f, d)...)
+		case "NO_COMPANION_OBJECT":
+			out = append(out, CodeAction{Title: "Add 'is'", Kind: "quickfix", IsPreferred: true, Diagnostics: []Diagnostic{d},
+				Edit: single(TextEdit{Range: Range{Start: d.Range.Start, End: d.Range.Start}, NewText: "is "})})
+		case kotlin.CodeNamedArgColon:
+			start := f.Doc.Offset(d.Range.Start)
+			end := f.Doc.Offset(d.Range.End)
+			if start >= len(f.Doc.Text) || f.Doc.Text[start] != ':' {
+				break
+			}
+			repl := " ="
+			if start > 0 && (f.Doc.Text[start-1] == ' ' || f.Doc.Text[start-1] == '\t') {
+				repl = "="
+			}
+			out = append(out, CodeAction{Title: "Use '=' for named argument", Kind: "quickfix", IsPreferred: true, Diagnostics: []Diagnostic{d},
+				Edit: single(TextEdit{Range: f.Doc.Range(start, end), NewText: repl})})
 		case "UNUSED_VARIABLE":
 			start := f.Doc.Offset(d.Range.Start)
 			name := f.Doc.Text[start:f.Doc.Offset(d.Range.End)]
