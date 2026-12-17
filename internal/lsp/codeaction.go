@@ -49,6 +49,8 @@ func (s *Server) codeAction(p CodeActionParams) []CodeAction {
 			out = append(out, s.optInActions(f, d)...)
 		case "DELEGATE_SPECIAL_FUNCTION_MISSING":
 			out = append(out, s.delegateActions(f, d, p.Context.Diagnostics)...)
+		case "NAMED_PARAMETER_NOT_FOUND", "NAMED_ARGUMENTS_NOT_ALLOWED":
+			out = append(out, wrongImportActions(f, d)...)
 		case "UNUSED_VARIABLE":
 			start := f.Doc.Offset(d.Range.Start)
 			name := f.Doc.Text[start:f.Doc.Offset(d.Range.End)]
@@ -359,13 +361,14 @@ func optInFileEdit(f *analysis.File, arg string) (TextEdit, bool) {
 	return TextEdit{Range: Range{Start: p, End: p}, NewText: "@file:OptIn(" + arg + ")\n"}, true
 }
 
+// diagData reads a string entry of a diagnostic's Data (a map after a JSON round trip).
 func diagData(d Diagnostic, key string) string {
 	switch m := d.Data.(type) {
+	case map[string]string:
+		return m[key]
 	case map[string]any:
 		v, _ := m[key].(string)
 		return v
-	case map[string]string:
-		return m[key]
 	}
 	return ""
 }
@@ -421,4 +424,61 @@ func (s *Server) delegateActions(f *analysis.File, d Diagnostic, all []Diagnosti
 		}
 	}
 	return out
+}
+
+// wrongImportActions offers, for a call rejected by the symbol it resolved to, to switch to a
+// same-named symbol that accepts the call: the explicit import is replaced (keeping the imports
+// sorted), or a new import is added when the symbol came in implicitly.
+func wrongImportActions(f *analysis.File, d Diagnostic) []CodeAction {
+	var out []CodeAction
+	old := diagData(d, "import")
+	for _, q := range strings.Split(diagData(d, "suggest"), "|") {
+		if q == "" {
+			continue
+		}
+		have := false
+		for _, im := range f.AST.Imports {
+			if im.Path == q && im.Alias == "" && !im.Star {
+				have = true
+			}
+		}
+		var edits []TextEdit
+		title := "Replace import with '" + q + "'"
+		ims := f.AST.Imports
+		idx := -1
+		for i, im := range ims {
+			if old != "" && im.Path == old && im.Alias == "" && !im.Star {
+				idx = i
+			}
+		}
+		switch {
+		case idx >= 0 && have:
+			edits = []TextEdit{removeLineEdit(f, ims[idx])}
+		case idx >= 0:
+			if (idx == 0 || ims[idx-1].Path <= q) && (idx == len(ims)-1 || q <= ims[idx+1].Path) {
+				edits = []TextEdit{{Range: f.Doc.Range(ims[idx].PathStart, ims[idx].PathEnd), NewText: q}}
+			} else {
+				edits = []TextEdit{removeLineEdit(f, ims[idx]), importEdit(f, q)}
+			}
+		case have:
+			continue
+		default:
+			title = "Import '" + q + "'"
+			edits = []TextEdit{importEdit(f, q)}
+		}
+		out = append(out, CodeAction{Title: title, Kind: "quickfix", IsPreferred: len(out) == 0,
+			Diagnostics: []Diagnostic{d}, Edit: &WorkspaceEdit{Changes: map[string][]TextEdit{f.URI: edits}}})
+	}
+	return out
+}
+
+// removeLineEdit deletes the whole line of an import.
+func removeLineEdit(f *analysis.File, im kotlin.Import) TextEdit {
+	start, end := im.Start, im.End
+	ls := f.Doc.LineStart(f.Doc.Position(start).Line)
+	le := f.Doc.LineStart(f.Doc.Position(end).Line + 1)
+	if strings.TrimSpace(f.Doc.Text[ls:start]) == "" && strings.TrimSpace(f.Doc.Text[end:min(le, len(f.Doc.Text))]) == "" {
+		start, end = ls, le
+	}
+	return TextEdit{Range: f.Doc.Range(start, end)}
 }

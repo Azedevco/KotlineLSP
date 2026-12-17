@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,10 @@ type CallProblem struct {
 	Start, End int
 	Code       string
 	Message    string
+	// Data carries machine-readable details for code actions: "target" (the qualified name the call
+	// resolved to), "import" (the explicit import that brought it in, if any) and "suggest"
+	// ("|"-separated qualified names of same-named symbols that accept the call).
+	Data map[string]string
 }
 
 // callIndex maps simple names to every declaration of that name.
@@ -738,18 +743,33 @@ func (r *Resolver) checkCall(f *File, code []kotlin.Token, j int, name string, w
 	}
 	results := make([]callResult, len(cands))
 	anyOK := false
-	for i, c := range cands {
+	allJava, anyJava := true, false
+	for _, c := range cands {
 		if c.unknown {
 			return nil
 		}
-		a := args
 		if c.java {
-			for _, x := range args {
-				if x.name != "" {
-					return nil
-				}
-			}
+			anyJava = true
+		} else {
+			allJava = false
 		}
+	}
+	if anyJava {
+		for i := range args {
+			if args[i].name == "" {
+				continue
+			}
+			if allJava {
+				x := args[i]
+				return []CallProblem{r.withSuggestions(f, cands, args, lambda, wsCI, libCI, qualified, CallProblem{Start: x.nameStart, End: x.nameEnd,
+					Code:    "NAMED_ARGUMENTS_NOT_ALLOWED",
+					Message: "Named arguments are not allowed for non-Kotlin functions (" + r.candName(cands[0]) + ")"})}
+			}
+			return nil
+		}
+	}
+	for i, c := range cands {
+		a := args
 		results[i] = assign(c, a, lambda)
 		if results[i].kind == pkOK {
 			anyOK = true
@@ -782,8 +802,12 @@ func (r *Resolver) checkCall(f *File, code []kotlin.Token, j int, name string, w
 	c := cands[best]
 	switch res.kind {
 	case pkNamed:
-		return []CallProblem{{Start: res.at.nameStart, End: res.at.nameEnd, Code: "NAMED_PARAMETER_NOT_FOUND",
-			Message: "Cannot find a parameter with this name: " + res.at.name}}
+		msg := "Cannot find a parameter with this name: " + res.at.name
+		if q := r.foreignName(f, c); q != "" {
+			msg += " (in " + q + ")"
+		}
+		return []CallProblem{r.withSuggestions(f, cands, args, lambda, wsCI, libCI, qualified, CallProblem{Start: res.at.nameStart, End: res.at.nameEnd,
+			Code: "NAMED_PARAMETER_NOT_FOUND", Message: msg})}
 	case pkTooMany:
 		return []CallProblem{{Start: res.at.start, End: res.at.end, Code: "TOO_MANY_ARGUMENTS",
 			Message: "Too many arguments for '" + c.label + "'"}}
@@ -1322,4 +1346,101 @@ func importsName(f *File, name string) bool {
 		}
 	}
 	return false
+}
+
+// candName is the qualified name of the declaration a candidate stands for (the class for constructors).
+func (r *Resolver) candName(c candidate) string {
+	d := c.d
+	if c.owner != nil {
+		d = c.owner
+	}
+	return r.QualifiedName(Target{d, c.file})
+}
+
+// foreignName is the qualified name of c when it lives in another package than f, else "".
+func (r *Resolver) foreignName(f *File, c candidate) string {
+	if r.W.PackageOf(c.file) == f.AST.Package {
+		return ""
+	}
+	return r.candName(c)
+}
+
+// withSuggestions completes a rejected-call problem with the resolved target and, when other
+// top-level symbols of the same simple name would accept the named arguments, a "Did you mean"
+// hint (typically the same name imported from the wrong package).
+func (r *Resolver) withSuggestions(f *File, cands []candidate, args []arg, lambda *arg, wsCI, libCI *callIndex, qualified bool, p CallProblem) CallProblem {
+	if qualified || len(cands) == 0 {
+		return p
+	}
+	targets := map[string]bool{}
+	for _, c := range cands {
+		targets[r.candName(c)] = true
+	}
+	name := cands[0].d.Name
+	if cands[0].owner != nil {
+		name = cands[0].owner.Name
+	}
+	p.Data = map[string]string{}
+	if len(targets) == 1 {
+		tn := r.candName(cands[0])
+		p.Data["target"] = tn
+		for _, im := range f.AST.Imports {
+			if !im.Star && im.Alias == "" && im.Path == tn {
+				p.Data["import"] = tn
+			}
+		}
+	}
+	named := false
+	for _, a := range args {
+		if a.name != "" {
+			named = true
+		}
+	}
+	if !named {
+		return p
+	}
+	var sugg []string
+	seen := map[string]bool{}
+	try := func(cs []candidate) {
+		for _, c := range cs {
+			if c.unknown || c.java || c.d.Receiver != "" {
+				continue
+			}
+			q := r.candName(c)
+			if targets[q] || seen[q] || assign(c, args, lambda).kind != pkOK {
+				continue
+			}
+			seen[q] = true
+			sugg = append(sugg, q)
+		}
+	}
+	for _, ci := range []*callIndex{wsCI, libCI} {
+		if ci == nil {
+			continue
+		}
+		for _, t := range ci.funs[name] {
+			if t.Decl.Parent == nil {
+				try([]candidate{r.funCandidate(t)})
+			}
+		}
+		for _, t := range ci.classes[name] {
+			if t.Decl.Parent != nil {
+				continue
+			}
+			if cs, unknown := r.ctorCandidates(t); !unknown {
+				try(cs)
+			}
+		}
+	}
+	if len(sugg) == 0 {
+		return p
+	}
+	sort.Strings(sugg)
+	p.Data["suggest"] = strings.Join(sugg, "|")
+	quoted := make([]string, len(sugg))
+	for i, q := range sugg {
+		quoted[i] = "'" + q + "'"
+	}
+	p.Message += ". Did you mean " + strings.Join(quoted, " or ") + "?"
+	return p
 }
