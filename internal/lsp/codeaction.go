@@ -66,6 +66,10 @@ func (s *Server) codeAction(p CodeActionParams) []CodeAction {
 			}
 			out = append(out, CodeAction{Title: "Use '=' for named argument", Kind: "quickfix", IsPreferred: true, Diagnostics: []Diagnostic{d},
 				Edit: single(TextEdit{Range: f.Doc.Range(start, end), NewText: repl})})
+		case "UNRESOLVED_REFERENCE":
+			if a, ok := declareVarAction(f, d); ok {
+				out = append(out, a)
+			}
 		case "UNUSED_VARIABLE":
 			start := f.Doc.Offset(d.Range.Start)
 			name := f.Doc.Text[start:f.Doc.Offset(d.Range.End)]
@@ -123,6 +127,27 @@ func (s *Server) codeAction(p CodeActionParams) []CodeAction {
 		out = append(out, CodeAction{Title: "Organize imports", Kind: "source.organizeImports", Edit: single(edits...)})
 	}
 	return out
+}
+
+// declareVarAction offers `var x` for an unresolved `x = value` that starts a line (a statement).
+func declareVarAction(f *analysis.File, d Diagnostic) (CodeAction, bool) {
+	start, end := f.Doc.Offset(d.Range.Start), f.Doc.Offset(d.Range.End)
+	src := f.Doc.Text
+	if start < 0 || end > len(src) || start >= end {
+		return CodeAction{}, false
+	}
+	rest := strings.TrimLeft(src[end:], " \t")
+	if !strings.HasPrefix(rest, "=") || strings.HasPrefix(rest, "==") {
+		return CodeAction{}, false
+	}
+	ls := f.Doc.LineStart(d.Range.Start.Line)
+	if strings.TrimSpace(src[ls:start]) != "" {
+		return CodeAction{}, false
+	}
+	name := src[start:end]
+	pos := f.Doc.Range(start, start)
+	return CodeAction{Title: "Declare 'var " + name + "'", Kind: "quickfix", IsPreferred: true, Diagnostics: []Diagnostic{d},
+		Edit: &WorkspaceEdit{Changes: map[string][]TextEdit{f.URI: {{Range: pos, NewText: "var "}}}}}, true
 }
 
 // organizeImports sorts imports and drops unused/duplicate ones.
